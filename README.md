@@ -2,239 +2,314 @@
 
 <h1>🔊 AudioSync</h1>
 
-<p><strong>Sub-millisecond synchronized multi-room audio streaming over LAN</strong><br/>
-Capture system audio on Windows — play it in perfect sync across Android devices.</p>
+<p><strong>Low-Latency, Synchronized Multi-Room Audio Streaming over LAN</strong><br/>
+Capture system audio on Windows and stream it in tight sync to Android devices over Wi-Fi — no cables, no Bluetooth lag.</p>
 
-![Rust](https://img.shields.io/badge/Rust-CE422B?style=for-the-badge&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-2021-CE422B?style=for-the-badge&logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri_2-24C8D8?style=for-the-badge&logo=tauri&logoColor=white)
-![React](https://img.shields.io/badge/React-20232A?style=for-the-badge&logo=react&logoColor=61DAFB)
-![Android](https://img.shields.io/badge/Android-3DDC84?style=for-the-badge&logo=android&logoColor=white)
-![Windows](https://img.shields.io/badge/Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white)
+![React](https://img.shields.io/badge/React_19-20232A?style=for-the-badge&logo=react&logoColor=61DAFB)
+![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-WASAPI-0078D6?style=for-the-badge&logo=windows&logoColor=white)
+![Android](https://img.shields.io/badge/Android-cpal-3DDC84?style=for-the-badge&logo=android&logoColor=white)
+
+[Overview](#-overview) · [Architecture](#-architecture) · [Expandable Flowcharts](#-interactive-system-flowcharts) · [Deep Dive](#-engineering-deep-dive) · [Workspace Layout](#-workspace-layout) · [Quick Start](#-quick-start)
 
 </div>
 
 ---
 
-## ✨ What is AudioSync?
+## ✨ Overview
 
-AudioSync turns your **Windows PC into an audio hub** that streams whatever is playing — Spotify, YouTube, games, anything — to one or more **Android phones or tablets** on the same Wi-Fi network, all staying **perfectly in sync** with each other.
+**AudioSync** turns a Windows PC into a master **Audio Hub** that captures live desktop audio via **WASAPI Loopback** and broadcasts microsecond-timestamped PCM frames over UDP to **Audio Node** mobile receivers on the same local network.
 
-No audio cables. No Bluetooth lag. No proprietary apps. Just UDP, Rust, and math.
+Instead of relying on naive buffering or Bluetooth, every node continuously synchronizes its clock against the Hub using an **NTP-style handshake + Ordinary Least Squares (OLS) linear regression**, compensating for both **network latency** and **hardware clock skew** in real time.
+
+### Why AudioSync?
+
+| Feature | How It Works |
+| :--- | :--- |
+| **Zero-Wire System Capture** | Captures any Windows audio (Spotify, browser, games, DAW) via `wasapi` shared-mode loopback |
+| **Sub-MTU Wi-Fi Packets** | Packs **128 frames** per UDP datagram (~1,048 bytes) — stays below the 1,472-byte MTU to avoid Wi-Fi fragmentation & crackling |
+| **Clock Skew & Drift Compensation** | 60-point rolling **OLS linear regression** tracks both offset ($\theta$) and drift ($\alpha$) every 500 ms |
+| **Lock-Free Real-Time Playback** | Audio callback uses monotonic `Instant` + `AtomicU64` clock reads — zero mutexes or `SystemTime` syscalls in the RT audio thread |
+| **Auto-Recovering Capture** | Double-loop WASAPI engine automatically rebuilds streams on device switches, song transitions, or audio stalls |
+| **Shared Wire Protocol** | Single `sync_audio_engine` crate guarantees identical `bincode` packet layouts across Hub, Node, and CLI tools |
 
 ---
 
-## 🏗️ System Architecture
-
-```mermaid
-flowchart TD
-    subgraph HUB["🖥️  Audio Hub  (Windows)"]
-        direction TB
-        W[WASAPI Loopback Capture\nAll system audio]
-        P[Packet Packer\n128 frames · target_play_time μs]
-        T[NTP Time Server\nUDP :8080]
-        S[UDP Unicast Sender\nUDP :8081]
-        W --> P --> S
-    end
-
-    subgraph NODE["📱  Audio Node  (Android)"]
-        direction TB
-        R[UDP Receiver\nUDP :8081]
-        JB[Jitter Buffer\nBTreeMap · 100-packet window]
-        RT[RT Audio Callback\ncpal · lock-free clock]
-        SP[🔊 Speaker Output]
-        NTP[NTP Client\nOLS Clock Regression]
-        R --> JB --> RT --> SP
-    end
-
-    subgraph ENGINE["📦  sync_audio_engine  (shared crate)"]
-        PR[protocol.rs\nAudioPacket · SyncPing · SyncPong]
-    end
-
-    HUB -- "AudioPacket (bincode)" --> NODE
-    T <-- "SyncPing / SyncPong" --> NTP
-    ENGINE -. "imported by both" .-> HUB
-    ENGINE -. "imported by both" .-> NODE
-```
-
-<details>
-<summary><strong>▶ Clock Sync Flow (OLS Time Calibration)</strong></summary>
-
-```mermaid
-sequenceDiagram
-    participant N as 📱 Node
-    participant H as 🖥️ Hub
-
-    Note over N,H: Phase 1 — Initial Calibration (50 pings × 20 ms)
-    loop 50 times
-        N->>H: SyncPing { client_send_time: t1 }
-        H->>N: SyncPong { t1, master_recv_time: t2, master_send_time: t3 }
-        Note right of N: RTT = (t4 - t1) - (t3 - t2)<br/>offset = ((t2-t1) + (t3-t4)) / 2<br/>collect (t1, offset) point
-    end
-    Note over N: OLS regression → α (drift), θ (offset)
-    Note over N: master_time = local + θ + (α−1)×(local−t₀)
-
-    Note over N,H: Phase 2 — Continuous Refinement (60-point rolling window, 500 ms)
-    loop every 500 ms
-        N->>H: SyncPing
-        H->>N: SyncPong
-        Note right of N: Update rolling window<br/>Re-fit OLS → new α, θ<br/>Write to AtomicU64 (lock-free)
-    end
-```
-
-</details>
-
-<details>
-<summary><strong>▶ Audio Pipeline Flow (Hub → Node playback)</strong></summary>
+## 🏗️ Architecture
 
 ```mermaid
 flowchart LR
-    A["🎵 System Audio\nWASAPI Loopback"] --> B
-
-    subgraph HUB["Hub Threads"]
-        B["Producer Thread\nWASAPI capture\nauto-recovery loop"]
-        C["Consumer/Pacing Thread\nchunk into 128-frame packets\nassign target_play_time"]
-        B -- "crossbeam channel" --> C
+    subgraph HUB["🖥️ Audio Hub (Windows Desktop)"]
+        direction TB
+        WASAPI["WASAPI Loopback<br/>32-bit Float Capture"]
+        PACER["Pacing & Chunker<br/>128 frames · +200 ms target_play_time"]
+        TS["Time Server<br/>Tokio UDP :8080"]
+        SENDER["Unicast UDP Sender<br/>Active Nodes :8081"]
+        WASAPI --> PACER --> SENDER
     end
 
-    C -- "bincode UDP unicast\n~1 KB per packet" --> D
-
-    subgraph NODE["Node Threads"]
-        D["Async Receiver\ntokio UDP :8081"]
-        E["Sorter Thread\nBTreeMap by sequence_number\ngap detection"]
-        F["RT Audio Callback\ncpal lock-free\nmonotonic Instant clock"]
-        D -- "crossbeam channel" --> E --> F
+    subgraph ENGINE["📦 sync_audio_engine"]
+        PROTO["protocol.rs<br/>AudioPacket · SyncPing · SyncPong"]
     end
 
-    F --> G["🔊 Speaker"]
+    subgraph NODE["📱 Audio Node (Android Mobile)"]
+        direction TB
+        NTPC["NTP Client & OLS Sync<br/>Broadcast Discovery → Unicast Keepalive"]
+        NET["Network Listener<br/>UDP :8081"]
+        BM["Buffer Manager<br/>BTreeMap sorted by target_play_time"]
+        RT["RT Audio Callback (cpal)<br/>F32 / I16 · Lock-free Atomic Clock"]
+        SPK["🔊 Speaker Output"]
+        NET --> BM --> RT --> SPK
+    end
+
+    SENDER -- "AudioPacket (bincode / UDP)" --> NET
+    TS <-- "SyncPing / SyncPong (UDP)" --> NTPC
+    NTPC -. "AtomicU64 (t0, α, θ)" .-> RT
+    ENGINE -. "workspace dependency" .-> HUB
+    ENGINE -. "workspace dependency" .-> NODE
+```
+
+---
+
+## 📊 Interactive System Flowcharts
+
+Click any section below to expand the detailed flowchart.
+
+<details>
+<summary><strong>1. End-to-End Audio Capture, Pacing & Playback Pipeline</strong></summary>
+
+```mermaid
+flowchart LR
+    SYS["🎵 Windows System Audio"] --> PROD
+
+    subgraph HUB_THREADS["Hub Backend Threads"]
+        PROD["Producer Thread<br/>WASAPI Event-Driven Loopback<br/>Silent-flag zeroing & Auto-Recovery"]
+        CONS["Consumer / Pacing Thread<br/>Tracks frame timeline & 5 s client TTL<br/>Chunks into 128-frame AudioPackets"]
+        PROD -- "crossbeam bounded(64)" --> CONS
+    end
+
+    CONS -- "bincode UDP unicast<br/>to known clients :8081" --> T2
+
+    subgraph NODE_THREADS["Node Backend Threads"]
+        T2["Thread 2: Network Listener<br/>std::net::UdpSocket :8081<br/>100 ms read timeout"]
+        T3["Thread 3: Buffer Manager<br/>BTreeMap keyed by target_play_time<br/>Drops >40 ms stale · cap 150 packets"]
+        T1["Thread 1: RT Audio Callback (cpal)<br/>VecDeque(100) · Monotonic Instant clock<br/>Outputs silence if >10 ms early"]
+        T2 -- "raw_tx bounded(100)" --> T3
+        T3 -- "ready_tx bounded(100)<br/>when play_time ≤ master_now + 50 ms" --> T1
+    end
+
+    T1 --> DAC["🔊 Android Hardware DAC"]
+```
+
+</details>
+
+<details>
+<summary><strong>2. Clock Discovery, OLS Regression & Keepalive Sequence</strong></summary>
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as 📱 Node UI (React)
+    participant N as 📱 Node Backend
+    participant H as 🖥️ Hub (:8080)
+    participant HUI as 🖥️ Hub UI (React)
+
+    UI->>N: User taps "CONNECT & SYNC"
+    Note over N,H: Phase 1 — LAN Discovery & Initial Calibration (50 pings @ 20 ms)
+    loop 50 iterations
+        N->>H: Broadcast SyncPing { client_send_time: t1 } → 255.255.255.255:8080
+        H->>HUI: emit "client-ping" { ip, last_seen }
+        H-->>N: Unicast SyncPong { t1, master_recv_time: t2, master_send_time: t3 }
+        Note right of N: Record server_ip from first response<br/>RTT = (t4 − t1) − (t3 − t2)<br/>offset = ((t2 − t1) + (t3 − t4)) / 2
+    end
+
+    Note over N: Require ≥ 10 responses<br/>Initial lock: α = 1.0, θ = mean(offset)
+    N->>UI: emit "sync-update" (LOCKED TO HUB: server_ip)
+
+    Note over N,H: Phase 2 — Continuous Unicast Refinement (every 500 ms)
+    loop While connected
+        N->>H: Unicast SyncPing → server_ip:8080
+        H-->>N: SyncPong
+        alt RTT < 150 ms (spike rejection)
+            Note right of N: Push to 60-point rolling window (~30 s)<br/>Fit OLS regression: m = slope, b = intercept<br/>α = 1.0 + m, θ = b<br/>Atomic store → ClockState (t0, α, θ)
+            N->>UI: emit "sync-update" (ACTIVE SYNC, α, θ, latency)
+        else RTT ≥ 150 ms
+            Note right of N: Discard outlier to keep regression stable
+        end
+    end
+```
+
+</details>
+
+<details>
+<summary><strong>3. Hub WASAPI Capture & Auto-Recovery State Machine</strong></summary>
+
+```mermaid
+flowchart TD
+    START(["START AUDIO BROADCAST"]) --> CAS{"Compare-Exchange<br/>is_broadcasting: false → true"}
+    CAS -- "Already running" --> RET["Return status message"]
+    CAS -- "Acquired" --> OUTER["Outer Recovery Loop<br/>Get default Render Device & IAudioClient"]
+
+    OUTER --> CHECK{"32-bit Float<br/>Mix Format?"}
+    CHECK -- "No / Device Error" --> WAIT1["Sleep 500 ms & Retry"] --> OUTER
+    CHECK -- "Yes" --> INIT["Initialize WASAPI Loopback<br/>Event handle + Start Stream"]
+
+    INIT -- "Error" --> WAIT1
+    INIT -- "Started" --> INNER["Inner Capture Loop<br/>h_event.wait_for_event(100 ms)"]
+
+    INNER --> READ{"read_from_device()"}
+    READ -- "0 frames" --> INNER
+    READ -- "Err / Timeout" --> DROP["StreamGuard Drop → stop_stream()<br/>Sleep 200 ms"] --> OUTER
+    READ -- "Frames > 0" --> SILENT{"flags.silent == true?"}
+
+    SILENT -- "Yes" --> ZEROS["Send pre-allocated zero vec<br/>(keeps stream alive during silence)"]
+    SILENT -- "No" --> PCM["Convert bytes → f32 samples<br/>Send via audio_tx.try_send()"]
+
+    ZEROS --> INNER
+    PCM --> INNER
+```
+
+</details>
+
+<details>
+<summary><strong>4. Node Real-Time Audio Callback Decision Tree</strong></summary>
+
+```mermaid
+flowchart TD
+    CB(["cpal Audio Callback Invoked"]) --> CONN{"is_connected == true?"}
+    CONN -- "No" --> MUTE1["Fill output buffer with silence (0)"] --> END(["Return to DAC"])
+    CONN -- "Yes" --> DRAIN["Drain ready_rx → VecDeque (max 100)"]
+
+    DRAIN --> TIME["Read monotonic Instant + atomic ClockState<br/>master_now = local + θ + (α − 1)(local − t0)"]
+    TIME --> STALE{"Front packet<br/>target_play_time < master_now − 40 ms?"}
+
+    STALE -- "Yes" --> POP["Discard stale packet"] --> STALE
+    STALE -- "No" --> EMPTY{"Queue empty or<br/>master_now < target_play_time − 10 ms?"}
+
+    EMPTY -- "Yes (Wait)" --> MUTE2["Fill output buffer with silence (0)"] --> END
+    EMPTY -- "No (On Time)" --> COPY["Copy samples to DAC buffer<br/>(F32 direct copy or I16 clamped scale)"] --> END
 ```
 
 </details>
 
 ---
 
-## 📂 Repository Layout
-
-```
-AudioSync/                       ← Cargo workspace root
-├── Cargo.toml
-│
-├── audio_hub/                   ← Windows desktop app (Tauri + React)
-│   ├── src/                     ← TypeScript / React UI
-│   └── src-tauri/
-│       ├── src/main.rs          ← WASAPI capture + UDP sender + time server
-│       └── Cargo.toml           ← deps: wasapi, tokio, bincode, crossbeam
-│
-├── audio_node_mobile/           ← Android app (Tauri + React)
-│   ├── src/                     ← TypeScript / React UI
-│   └── src-tauri/
-│       ├── src/lib.rs           ← cpal output + OLS sync + jitter buffer
-│       ├── gen/android/         ← Gradle project (auto-generated by Tauri)
-│       └── Cargo.toml           ← deps: cpal, tokio, bincode, crossbeam, jni
-│
-└── sync_audio_engine/           ← Shared Rust library (no native deps)
-    └── src/
-        ├── lib.rs               ← re-exports protocol module
-        ├── protocol.rs          ← AudioPacket · SyncPing · SyncPong
-        └── bin/
-            ├── server.rs        ← standalone test server (no WASAPI needed)
-            └── client.rs        ← standalone test client
-```
-
----
-
-## 🔬 Technical Deep-Dive
+## 🔬 Engineering Deep Dive
 
 <details>
-<summary><strong>⏱️ Time Synchronization</strong></summary>
+<summary><strong>⏱️ Time Synchronization Math (NTP + OLS Regression)</strong></summary>
 
-AudioSync uses a custom **NTP-inspired protocol** with **Ordinary Least Squares (OLS)** regression instead of a simple average — this separates true clock *drift* (rate difference between clocks) from *offset* (absolute time difference), making sync stable even if one device's clock runs slightly fast or slow.
+AudioSync maps each Node's local clock to the Hub's master microsecond clock using four timestamps per ping–pong exchange (`t1` node send, `t2` hub recv, `t3` hub send, `t4` node recv):
 
-| Parameter | Meaning |
-|-----------|---------|
-| `α` (alpha) | Clock frequency ratio (1.0 = no drift) |
-| `θ` (theta) | Constant time offset in microseconds |
-| `t₀` | Reference epoch for the regression line |
+$$\text{RTT} = (t_4 - t_1) - (t_3 - t_2)$$
 
-**Converted master time:**
-```
-master_time = local_time + θ + (α − 1) × (local_time − t₀)
-```
+$$\text{offset} = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
 
-- **Phase 1:** 50 ping–pong samples collected 20 ms apart → OLS fit → locked.
-- **Phase 2:** 60-point rolling window, re-fit every 500 ms → drift tracking.
-- **RT callback:** reads `ClockState` via three `AtomicU64` loads (lock-free, no mutex in audio path).
+Over a **60-sample rolling window** (with RTT spikes $\ge 150\text{ ms}$ rejected and $x$ shifted by $t_{0,\text{reg}}$ to preserve `f64` precision), the Node fits an **Ordinary Least Squares** line:
+
+$$\text{master\_time} = \text{local\_time} + \theta + (\alpha - 1) \cdot (\text{local\_time} - t_0)$$
+
+- **$\alpha$ (Clock Skew):** Rate ratio between Node and Hub oscillators ($\approx 1.0000000$).
+- **$\theta$ (Base Offset):** Microsecond offset between epochs.
+- **Lock-Free Handoff:** `ClockState` stores `t0`, `alpha`, and `theta` as `AtomicU64` bitfields (`Acquire`/`Release`) so the real-time audio callback never contends on a lock.
 
 </details>
 
 <details>
-<summary><strong>📦 Packet Design</strong></summary>
+<summary><strong>📦 Wire Protocol & Sub-MTU Packet Sizing</strong></summary>
 
-Each `AudioPacket` carries:
+All binaries share the exact same serialization types defined in `sync_audio_engine/src/protocol.rs`:
 
 ```rust
+pub struct SyncPing {
+    pub client_send_time: u64,
+}
+
+pub struct SyncPong {
+    pub client_send_time: u64,
+    pub master_recv_time: u64,
+    pub master_send_time: u64,
+}
+
 pub struct AudioPacket {
-    pub sequence_number: u64,   // detect dropped UDP packets
-    pub target_play_time: u64,  // microsecond master-clock timestamp
-    pub samples: Vec<f32>,      // raw 32-bit float audio samples
+    pub sequence_number: u64,
+    pub target_play_time: u64,
+    pub samples: Vec<f32>,
 }
 ```
 
-**128 frames per packet** was chosen deliberately:
-- 128 frames × 2 channels × 4 bytes = **1,024 bytes** payload
-- + ~24 bytes bincode overhead = **~1,048 bytes total**
-- Stays comfortably under the **1,472-byte** Wi-Fi UDP MTU limit → **zero fragmentation**, zero hidden packet loss.
-
-> Prior version used 256 frames (~2,072 bytes), which exceeded MTU every packet and was the **root cause of crackling**.
+- **128 frames per packet** (`MAX_FRAMES_PER_PACKET = 128`) $\times$ 2 channels $\times$ 4 bytes = **1,024 bytes** PCM payload (+ ~24 bytes `bincode` metadata $\approx$ **1,048 bytes**).
+- Keeps every UDP datagram well under the **1,472-byte** Ethernet/Wi-Fi payload limit so packets never fragment across the LAN.
+- Each packet schedules playback **`+200 ms`** ahead of capture time, giving the Node's buffer manager and jitter queue headroom without perceptible lag.
 
 </details>
 
 <details>
-<summary><strong>🔄 Auto-Recovery (Hub)</strong></summary>
+<summary><strong>📱 Android Integration Notes</strong></summary>
 
-The Hub's WASAPI capture runs in a **double-loop**:
-
-- **Outer loop** — rebuilds the entire WASAPI device/client/stream on any failure (device change, song skip, speaker unplug). Retries every 500 ms.
-- **Inner loop** — real-time capture using WASAPI event-driven mode (`set_get_eventhandle`). 100 ms timeout triggers outer-loop recovery.
-
-`StreamGuard` implements `Drop` to call `stop_stream()`, preventing resource leaks even on panic.
-
-</details>
-
-<details>
-<summary><strong>🎚️ Jitter Buffer & Playback (Node)</strong></summary>
-
-The Node handles network jitter with a **sliding window jitter buffer**:
-
-1. Incoming packets stored in a `VecDeque<AudioPacket>` (capacity 100).
-2. The RT audio callback computes `master_now` using the atomic clock state (monotonic `Instant` + calibrated offset — no `SystemTime::now()` in the RT path).
-3. Packets whose `target_play_time` is **more than 40 ms in the past** are discarded (too late to be useful).
-4. Packets whose `target_play_time` is **more than 10 ms in the future** cause the callback to output silence (wait for them).
-5. Supports both **F32 and I16** output sample formats — auto-detected at runtime.
+- **`JNI_OnLoad` + `ndk-context`:** Initializes the Android `Application` context at library load so `cpal`'s AAudio/Oboe backend can query hardware output streams cleanly.
+- **NDK Linkage Guards:** Provides `__cxa_pure_virtual` and `__gxx_personality_v0` symbols on `target_os = "android"` for safe native audio linking.
+- **Unicast Keepalive:** Discovery uses LAN broadcast (`255.255.255.255:8080`), then immediately pins `hub_addr` to `{server_ip}:8080` for all 500 ms keepalive pings.
 
 </details>
 
 ---
 
-## 🚀 Getting Started
+## 📂 Workspace Layout
 
-### Prerequisites
-
-| Requirement | Hub (Windows) | Node (Android) |
-|------------|:---:|:---:|
-| Rust stable | ✅ | ✅ |
-| Node.js ≥ 18 | ✅ | ✅ |
-| Windows 10/11 | ✅ | — |
-| Android SDK + NDK | — | ✅ |
-| Rust target `aarch64-linux-android` | — | ✅ |
-
-```bash
-# Add Android Rust target (Node only)
-rustup target add aarch64-linux-android
+```text
+AudioSync/                             # Cargo workspace root (resolver = "2")
+├── Cargo.toml                         # Shared workspace manifest
+│
+├── sync_audio_engine/                 # Shared Rust protocol & CLI test tools
+│   ├── Cargo.toml
+│   └── src/
+│       ├── lib.rs                     # Exports protocol module
+│       ├── protocol.rs                # AudioPacket, SyncPing, SyncPong
+│       └── bin/
+│           ├── server.rs              # Standalone 440 Hz metronome test broadcaster
+│           └── client.rs              # Standalone localhost test receiver
+│
+├── audio_hub/                         # Windows Tauri 2 desktop transmitter
+│   ├── package.json                   # React 19 + TypeScript + Vite 7 + Tauri 2
+│   ├── src/App.tsx                    # Hub UI (broadcast toggle & active nodes list)
+│   └── src-tauri/
+│       ├── Cargo.toml                 # wasapi 0.14, tokio, bincode, crossbeam-channel
+│       ├── tauri.conf.json
+│       └── src/main.rs                # WASAPI loopback capture, pacing, UDP :8080/:8081
+│
+└── audio_node_mobile/                 # Android Tauri 2 mobile receiver
+    ├── package.json                   # React 19 + TypeScript + Vite 7 + Tauri 2
+    ├── src/App.tsx                    # Node UI (connect toggle & α / θ / RTT telemetry)
+    └── src-tauri/
+        ├── Cargo.toml                 # cpal 0.15.3, tokio, bincode, jni, ndk-context
+        ├── capabilities/default.json  # Enables core:event:default for live telemetry
+        ├── gen/android/               # Tauri-generated Android Gradle project
+        └── src/lib.rs                 # Clock sync, jitter buffer, cpal output, JNI_OnLoad
 ```
 
 ---
 
-### Run the Hub (Windows)
+## 🚀 Quick Start
+
+### Prerequisites
+
+| Tool / SDK | Hub (Windows) | Node (Android) | CLI Tools |
+| :--- | :---: | :---: | :---: |
+| **Rust Toolchain** (`rustup`, stable) | ✅ | ✅ | ✅ |
+| **Node.js** ($\ge 18$) & `npm` | ✅ | ✅ | — |
+| **Windows 10 / 11** (WASAPI loopback) | ✅ | — | — |
+| **Android SDK + NDK** (`ANDROID_HOME`, `NDK_HOME`) | — | ✅ | — |
+| **Rust Android Target** (`aarch64-linux-android`) | — | ✅ | — |
+
+```bash
+# Install Android target if building audio_node_mobile
+rustup target add aarch64-linux-android
+```
+
+### 1️⃣ Start the Hub (Windows)
 
 ```bash
 cd audio_hub
@@ -242,11 +317,16 @@ npm install
 npm run tauri dev
 ```
 
-Click **"Start Broadcast"** in the UI. The Hub begins capturing system audio and listening on **UDP :8080** (time sync) and **UDP :8081** (audio).
+1. Start playing any audio on your Windows PC (32-bit float default mix format).
+2. Click **`START AUDIO BROADCAST`** in the **Master Audio Hub** window.
+3. The Hub binds **UDP `:8080`** (time sync) and sends unicast audio to connected nodes on **UDP `:8081`**.
 
----
+> [!TIP]
+> If Windows Firewall prompts when launching `audio_hub`, allow access on **Private networks** so Android devices on your Wi-Fi can reach UDP ports `8080` and `8081`.
 
-### Run the Node (Android)
+### 2️⃣ Start the Node (Android)
+
+Connect an Android phone via USB (with USB debugging enabled) on the **same Wi-Fi network** as your PC:
 
 ```bash
 cd audio_node_mobile
@@ -254,38 +334,37 @@ npm install
 npm run tauri android dev
 ```
 
-> Both devices must be on the **same Wi-Fi network**. The Node auto-discovers the Hub via LAN broadcast on startup.
+1. Tap **`CONNECT & SYNC`** in the **Audio Node** app.
+2. Wait ~1 second while initial calibration runs (`Calibrating Initial Sync (0/50)...`).
+3. Once telemetry switches to **`LOCKED TO HUB: <IP>`** → **`ACTIVE SYNC`**, audio begins playing in sync and the Node's IP appears as **`● SYNCED`** on the Hub dashboard.
 
-Tap **"Connect to Hub"**. Watch the sync telemetry panel: once it reads `LOCKED TO HUB: <IP>`, audio plays in sync.
+### 3️⃣ Standalone Protocol Test CLI (No Mobile Device Required)
 
----
-
-### Standalone Test CLI
-
-Useful for testing the protocol without WASAPI or an Android device:
+Test the sync math and UDP audio pipeline locally on a single machine using the synthetic 440 Hz metronome server (`255.255.255.255:8081`) and localhost client (`127.0.0.1:8080`):
 
 ```bash
-cd sync_audio_engine
-cargo run --bin server   # terminal 1 — test server (time sync + audio sink)
-cargo run --bin client   # terminal 2 — test client (synthetic audio source)
+# Terminal 1 — Master Clock & 440 Hz Metronome Server
+cargo run --package sync_audio_engine --bin server
+
+# Terminal 2 — Sync Client & Local Audio Output
+cargo run --package sync_audio_engine --bin client
 ```
 
 ---
 
 ## 🛠️ Tech Stack
 
-| Layer | Hub | Node | Engine |
-|-------|-----|------|--------|
-| **UI** | React + TypeScript | React + TypeScript | — |
-| **Desktop/Mobile** | Tauri 2 | Tauri 2 (Android) | — |
-| **Audio** | WASAPI loopback (`wasapi 0.14`) | cpal (`0.15.3`) | — |
-| **Networking** | Tokio async UDP | Tokio async UDP | — |
-| **Serialization** | bincode 1.3 | bincode 1.3 | bincode 1.3 |
-| **Concurrency** | crossbeam-channel | crossbeam-channel | — |
-| **Protocol types** | `sync_audio_engine` | `sync_audio_engine` | Defined here |
+| Layer | Hub (`audio_hub`) | Node (`audio_node_mobile`) | Shared (`sync_audio_engine`) |
+| :--- | :--- | :--- | :--- |
+| **Frontend** | React 19 · TypeScript · Vite 7 | React 19 · TypeScript · Vite 7 | — |
+| **App Framework** | Tauri 2 (Desktop) | Tauri 2 (Android Mobile) | — |
+| **Audio Engine** | `wasapi 0.14` (Loopback) | `cpal 0.15.3` (AAudio / Oboe via JNI) | `cpal 0.15.3` (CLI only) |
+| **Networking** | `tokio` Async UDP + `std::net` | `tokio` Async UDP + `std::net` | `tokio` + `std::net` |
+| **Serialization** | `bincode 1.3` + `serde` | `bincode 1.3` + `serde` | `bincode 1.3` + `serde` |
+| **Concurrency** | `crossbeam-channel` + `std::sync` | `crossbeam-channel` + `AtomicU64` | `std::sync::Mutex` |
 
 ---
 
 <div align="center">
-<sub>Built with Rust 🦀 · Tauri 2 · WASAPI · cpal · Tokio</sub>
+<sub>Built with 🦀 Rust · Tauri 2 · WASAPI · cpal · Tokio</sub>
 </div>
