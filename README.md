@@ -1,16 +1,16 @@
 <div align="center">
 
-<h1>🔊 AudioSync</h1>
+<h1><img src="./assets/audiosync-logo.svg" width="44" height="44" align="absmiddle" alt="AudioSync Logo" />&nbsp; AudioSync</h1>
 
 <p><strong>Sub-Millisecond Synchronized Multi-Room Audio Streaming over LAN</strong><br/>
-Turn any Windows PC into a wireless audio hub and stream live desktop sound in tight sync to Android devices over Wi-Fi — no cables, no Bluetooth lag.</p>
+Turn any Windows PC into a wireless audio hub and stream live desktop sound in tight sync to Android devices over Wi-Fi — zero cables, zero Bluetooth lag.</p>
 
-![Rust](https://img.shields.io/badge/Rust-2021-CE422B?style=for-the-badge&logo=rust&logoColor=white)
-![Tauri](https://img.shields.io/badge/Tauri_2-24C8D8?style=for-the-badge&logo=tauri&logoColor=white)
-![React](https://img.shields.io/badge/React_19-20232A?style=for-the-badge&logo=react&logoColor=61DAFB)
-![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)
-![Windows](https://img.shields.io/badge/Windows-WASAPI-0078D6?style=for-the-badge&logo=windows&logoColor=white)
-![Android](https://img.shields.io/badge/Android-AAudio%20%2F%20Oboe-3DDC84?style=for-the-badge&logo=android&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-2021-C2410C?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)
+![Tauri](https://img.shields.io/badge/Tauri-2.0-0284C7?style=for-the-badge&logo=tauri&logoColor=white&labelColor=0F172A)
+![React](https://img.shields.io/badge/React-19-0F766E?style=for-the-badge&logo=react&logoColor=61DAFB&labelColor=0F172A)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.8-1D4ED8?style=for-the-badge&logo=typescript&logoColor=white&labelColor=0F172A)
+![Windows](https://img.shields.io/badge/Windows-WASAPI-4338CA?style=for-the-badge&logo=windows&logoColor=white&labelColor=0F172A)
+![Android](https://img.shields.io/badge/Android-AAudio%20%2F%20Oboe-059669?style=for-the-badge&logo=android&logoColor=white&labelColor=0F172A)
 
 [Overview](#-overview) · [Architecture](#-architecture) · [Flowcharts](#-interactive-flowcharts) · [Deep Dive](#-engineering-deep-dive) · [Project Structure](#-project-structure) · [Quick Start](#-quick-start)
 
@@ -33,7 +33,7 @@ Unlike simple audio-streaming tools or Bluetooth, every mobile receiver continuo
 | **Continuous Drift Correction** | Tracks both clock offset and clock rate skew every **500 ms** over a rolling 60-sample window |
 | **Lock-Free Audio Playback** | Real-time playback reads monotonic timers and atomic clock state with zero lock contention |
 | **Self-Healing Capture Engine** | Automatically recovers from device switches, track changes, and temporary playback pauses |
-| **Unified Wire Protocol** | Desktop hub, mobile receiver, and CLI tools share one strongly typed serialization engine |
+| **Unified Wire Protocol** | Desktop hub, mobile receiver, and engine tools share one strongly typed binary wire format |
 
 ---
 
@@ -89,26 +89,24 @@ Click any section below to expand its detailed system flow.
 <summary><strong>1. End-to-End Audio Streaming Pipeline (Hub → Mobile Speakers)</strong></summary>
 
 ```mermaid
-flowchart TB
-    subgraph HUB_PIPE["Hub Processing Stages"]
-        direction LR
+flowchart LR
+    subgraph HUB_PIPE["🖥️ Hub Processing Stages"]
+        direction TB
         SRC["🎵 Desktop Audio<br/>Windows Mix"]
         PROD["Capture Thread<br/>Event Loopback"]
         CONS["Pacing Thread<br/>128-Frame Packets"]
         SRC --> PROD --> CONS
     end
 
-    subgraph NODE_PIPE["Mobile Processing Stages"]
-        direction LR
+    subgraph NODE_PIPE["📱 Mobile Processing Stages"]
+        direction TB
         NET["UDP Listener<br/>Port :8081"]
         MGR["Buffer Manager<br/>Time-Ordered Queue"]
-        DAC["Output Callback<br/>Monotonic Clock"]
+        DAC["🔊 Output Callback<br/>Monotonic Clock"]
         NET --> MGR --> DAC
     end
 
-    SPK(["🔊 Synchronized Mobile Speakers"])
-
-    HUB_PIPE -- "Unicast UDP (~1 KB on :8081)" --> NODE_PIPE --> SPK
+    HUB_PIPE -- "Unicast UDP<br/>~1 KB on :8081" --> NODE_PIPE
 
     style HUB_PIPE fill:#F43F5E,fill-opacity:0.12,stroke:#F43F5E,stroke-width:2px
     style NODE_PIPE fill:#14B8A6,fill-opacity:0.12,stroke:#14B8A6,stroke-width:2px
@@ -119,7 +117,6 @@ flowchart TB
     style NET fill:#4338CA,stroke:#818CF8,stroke-width:2px,color:#FFFFFF
     style MGR fill:#0E7490,stroke:#22D3EE,stroke-width:2px,color:#FFFFFF
     style DAC fill:#047857,stroke:#34D399,stroke-width:2px,color:#FFFFFF
-    style SPK fill:#166534,stroke:#4ADE80,stroke-width:2px,color:#FFFFFF
 ```
 
 </details>
@@ -129,13 +126,12 @@ flowchart TB
 
 ```mermaid
 sequenceDiagram
-    autonumber
     participant M as 📱 Mobile Node
     participant H as 🖥️ Windows Hub
-    participant UI as 📊 Live Dashboards
+    participant UI as 📊 Dashboards
 
     rect rgba(59, 130, 246, 0.12)
-        Note over M,H: Phase 1 — LAN Discovery (50 Pings @ 20 ms)
+        Note over M,UI: Phase 1 — LAN Discovery (50 Pings @ 20 ms)
         M->>H: Broadcast Sync Pings
         H->>UI: Show Node IP Active
         H-->>M: Unicast Pongs (t2, t3)
@@ -143,15 +139,11 @@ sequenceDiagram
     end
 
     rect rgba(16, 185, 129, 0.12)
-        Note over M,H: Phase 2 — Unicast Drift Sync (Every 500 ms)
+        Note over M,UI: Phase 2 — Unicast Drift Sync (Every 500 ms)
         loop While Connected
             M->>H: Unicast Ping → Hub IP
-            H-->>M: Unicast Pong
-            alt Latency under 150 ms
-                M->>UI: OLS Fit → "ACTIVE SYNC" (Skew, Offset, RTT)
-            else Spike ≥ 150 ms
-                Note right of M: Discard outlier sample
-            end
+            H-->>M: Unicast Pong (reject RTT ≥ 150 ms)
+            M->>UI: 60-Pt OLS Fit → "ACTIVE SYNC"
         end
     end
 ```
@@ -162,29 +154,37 @@ sequenceDiagram
 <summary><strong>3. Hub Audio Capture & Self-Healing Recovery Lifecycle</strong></summary>
 
 ```mermaid
-flowchart TD
-    START(["Start Broadcast"]) --> OUTER["Open Playback Device<br/>Verify 32-Bit Float"]
-    OUTER -- "Unavailable" --> WAIT["Sleep 500 ms<br/>Retry Device"] --> OUTER
-    OUTER -- "Ready" --> INNER["Event Capture Loop<br/>100 ms Timeout"]
+flowchart LR
+    subgraph SETUP["🔧 Device Setup & Recovery"]
+        direction TB
+        START(["Start Broadcast"])
+        OUTER["Open Playback Device<br/>Verify 32-Bit Float"]
+        WAIT["Sleep 500 ms<br/>Retry Device"]
+        START --> OUTER
+        OUTER -- "Busy" --> WAIT --> OUTER
+    end
 
-    INNER -- "Timeout / Swap" --> RESET["Reset Stream<br/>Pause 200 ms"] --> OUTER
-    INNER -- "Audio Ready" --> SIL{"System<br/>Silent?"}
+    subgraph CAPTURE["🎙️ Real-Time Capture Loop"]
+        direction TB
+        INNER["Event Capture Loop<br/>100 ms Timeout"]
+        PCM["Forward Live PCM<br/>Send to Pacer"]
+        ZERO["Send Zero Buffer<br/>Keep Timeline"]
+        INNER -- "Live Audio" --> PCM
+        INNER -- "Silent" --> ZERO
+    end
 
-    SIL -- "No" --> PCM["Forward Samples<br/>Live Audio"]
-    SIL -- "Yes" --> ZERO["Send Zero Buffer<br/>Keep Timeline"]
+    SETUP -- "Stream Ready" --> CAPTURE
+    CAPTURE -- "Timeout / Swap<br/>200 ms Reset" --> SETUP
 
-    PCM --> NEXT(["Send to Pacer & Loop"])
-    ZERO --> NEXT
+    style SETUP fill:#3B82F6,fill-opacity:0.12,stroke:#3B82F6,stroke-width:2px
+    style CAPTURE fill:#10B981,fill-opacity:0.12,stroke:#10B981,stroke-width:2px
 
     style START fill:#1E40AF,stroke:#60A5FA,stroke-width:2px,color:#FFFFFF
     style OUTER fill:#0369A1,stroke:#38BDF8,stroke-width:2px,color:#FFFFFF
     style WAIT fill:#991B1B,stroke:#F87171,stroke-width:2px,color:#FFFFFF
     style INNER fill:#0F766E,stroke:#2DD4BF,stroke-width:2px,color:#FFFFFF
-    style RESET fill:#9A3412,stroke:#FB923C,stroke-width:2px,color:#FFFFFF
-    style SIL fill:#5B21B6,stroke:#A78BFA,stroke-width:2px,color:#FFFFFF
     style PCM fill:#166534,stroke:#4ADE80,stroke-width:2px,color:#FFFFFF
     style ZERO fill:#334155,stroke:#94A3B8,stroke-width:2px,color:#FFFFFF
-    style NEXT fill:#1D4ED8,stroke:#60A5FA,stroke-width:2px,color:#FFFFFF
 ```
 
 </details>
@@ -193,25 +193,39 @@ flowchart TD
 <summary><strong>4. Mobile Real-Time Playback Decision Tree</strong></summary>
 
 ```mermaid
-flowchart TD
-    WAKE(["Audio Callback"]) --> CONN{"Connected?"}
-    CONN -- "No" --> MUTE_A["Output Silence<br/>Idle Mode"] --> DONE(["Return Buffer to DAC"])
-    CONN -- "Yes" --> SYNC["Read Sync Clock<br/>& Ready Queue"]
+flowchart LR
+    subgraph GATE["🔒 Connection & Clock Gate"]
+        direction TB
+        WAKE(["Audio Callback<br/>Triggered"])
+        CONN{"Connected<br/>to Hub?"}
+        MUTE_A["Output Silence<br/>Idle Mode"]
+        WAKE --> CONN
+        CONN -- "No" --> MUTE_A
+    end
 
-    SYNC --> CHK{"Packet<br/>Timing?"}
-    CHK -- "Over 40 ms Late" --> DROP["Discard Packet<br/>Avoid Lag"] --> CHK
-    CHK -- "On Time" --> PLAY["Feed Audio Samples<br/>32-Bit / 16-Bit"] --> DONE
-    CHK -- "Over 10 ms Early" --> MUTE_B["Output Silence<br/>Hold Window"] --> DONE
+    subgraph PLAYBACK["🎚️ Timed Playback Window"]
+        direction TB
+        CHK["Compare Master Clock<br/>vs Target Play Time"]
+        DROP["Discard Packet<br/>Over 40 ms Late"]
+        MUTE_B["Hold Silence<br/>Over 10 ms Early"]
+        PLAY["🔊 Feed Audio DAC<br/>32-Bit / 16-Bit"]
+        CHK -- "Late" --> DROP
+        CHK -- "Early" --> MUTE_B
+        CHK -- "On Time" --> PLAY
+    end
+
+    GATE -- "Yes · Drain<br/>Ready Queue" --> PLAYBACK
+
+    style GATE fill:#8B5CF6,fill-opacity:0.12,stroke:#8B5CF6,stroke-width:2px
+    style PLAYBACK fill:#F59E0B,fill-opacity:0.12,stroke:#F59E0B,stroke-width:2px
 
     style WAKE fill:#6B21A8,stroke:#C084FC,stroke-width:2px,color:#FFFFFF
     style CONN fill:#3730A3,stroke:#818CF8,stroke-width:2px,color:#FFFFFF
     style MUTE_A fill:#334155,stroke:#94A3B8,stroke-width:2px,color:#FFFFFF
-    style SYNC fill:#0E7490,stroke:#22D3EE,stroke-width:2px,color:#FFFFFF
     style CHK fill:#B45309,stroke:#FBBF24,stroke-width:2px,color:#FFFFFF
     style DROP fill:#BE123C,stroke:#FB7185,stroke-width:2px,color:#FFFFFF
-    style PLAY fill:#059669,stroke:#34D399,stroke-width:2px,color:#FFFFFF
     style MUTE_B fill:#C2410C,stroke:#FB923C,stroke-width:2px,color:#FFFFFF
-    style DONE fill:#1E293B,stroke:#64748B,stroke-width:2px,color:#FFFFFF
+    style PLAY fill:#059669,stroke:#34D399,stroke-width:2px,color:#FFFFFF
 ```
 
 </details>
@@ -273,8 +287,8 @@ AudioSync/                        # Unified Cargo workspace root
 │   ├── src/                      # Mobile UI (connection toggle & live sync telemetry)
 │   └── src-tauri/                # Clock calibration, jitter buffer, Android audio & JNI bridge
 │
-└── sync_audio_engine/            # Shared protocol crate & standalone CLI test tools
-    └── src/                      # Common wire packet definitions + test broadcaster/receiver
+└── sync_audio_engine/            # Shared wire-protocol crate & standalone test tools
+    └── src/                      # Common packet definitions & local protocol test binaries
 ```
 
 ---
@@ -283,16 +297,18 @@ AudioSync/                        # Unified Cargo workspace root
 
 ### Prerequisites
 
-| Requirement | Windows Hub | Android Node | Standalone CLI |
-| :--- | :---: | :---: | :---: |
-| **Rust Toolchain** (`rustup`, stable) | ✅ | ✅ | ✅ |
-| **Node.js** (≥ 18) & `npm` | ✅ | ✅ | — |
-| **Windows 10 / 11** | ✅ | — | — |
-| **Android SDK & NDK** (`ANDROID_HOME`, `NDK_HOME`) | — | ✅ | — |
-| **Android Rust Target** (`aarch64-linux-android`) | — | ✅ | — |
+| Requirement | Windows Hub | Android Node |
+| :--- | :---: | :---: |
+| **Rust Toolchain** (`rustup`, stable) | ✅ | ✅ |
+| **Node.js** (≥ 18) & `npm` | ✅ | ✅ |
+| **Windows 10 / 11** (active audio output device, 32-bit float mix) | ✅ | — |
+| **Java JDK 17+** | — | ✅ |
+| **Android SDK (API 35) & NDK** (`ANDROID_HOME`, `NDK_HOME`) | — | ✅ |
+| **Android Device** (API 24+, USB Debugging enabled) | — | ✅ |
+| **Android Rust Target** (`aarch64-linux-android` for ARM64 phones) | — | ✅ |
 
 ```bash
-# Add Android compilation target (required for mobile builds)
+# Add the ARM64 Android target before running the mobile app
 rustup target add aarch64-linux-android
 ```
 
@@ -304,16 +320,16 @@ npm install
 npm run tauri dev
 ```
 
-1. Start playing audio on your Windows PC.
-2. Click **`START AUDIO BROADCAST`** in the **Master Audio Hub** window.
-3. The Hub begins listening for time sync on **UDP `:8080`** and streaming audio on **UDP `:8081`**.
+1. Ensure an audio output device (speakers/headphones) is active in Windows Sound settings, then play audio on your PC.
+2. When the **Audio Control Center** (**Master Audio Hub**) window opens, click **`START AUDIO BROADCAST`**.
+3. Status switches to **`Broadcast Engine Initialized and Verified.`** (listening for time sync on **UDP `:8080`** and streaming audio on **UDP `:8081`**).
 
 > [!TIP]
-> When Windows Firewall prompts on first launch, allow network access on **Private networks** so Android devices on the same Wi-Fi can communicate over UDP ports `8080` and `8081`.
+> Ensure both PC and Android phone are on the **same Wi-Fi network** (with router AP/client isolation disabled), and allow Windows Firewall access on **Private networks** for UDP ports `8080` and `8081`.
 
 ### 2️⃣ Launch the Android Node
 
-Connect your Android phone via USB (with USB Debugging enabled) on the **same Wi-Fi network** as your Windows PC:
+Connect your Android phone over USB (with **USB Debugging** enabled) on the same Wi-Fi network:
 
 ```bash
 cd audio_node_mobile
@@ -321,21 +337,28 @@ npm install
 npm run tauri android dev
 ```
 
-1. Tap **`CONNECT & SYNC`** in the **Audio Node** app.
-2. Initial calibration runs for ~1 second (`Calibrating Initial Sync`).
-3. Once status transitions to **`LOCKED TO HUB`** → **`ACTIVE SYNC`**, synchronized audio begins playing and your device's IP appears as **`● SYNCED`** on the Hub dashboard.
+1. Wait for the Android app to build, install, and launch on your phone.
+2. Tap **`CONNECT & SYNC`** in the **Audio Node** app.
+3. Initial calibration runs for ~1 second (`Calibrating Initial Sync`), locks onto your PC (`LOCKED TO HUB: <IP>`), and transitions to **`ACTIVE SYNC`**.
+4. Your phone begins playing audio in sync, and its IP appears as **`● SYNCED`** on the Hub dashboard.
 
-### 3️⃣ Standalone CLI Test (Optional)
+> [!NOTE]
+> Building a universal release APK (`npm run tauri android build`) requires all four Android Rust targets (`aarch64-linux-android`, `armv7-linux-androideabi`, `i686-linux-android`, `x86_64-linux-android`), or pass `-- --target aarch64` for ARM64 only.
 
-Verify clock synchronization and UDP streaming locally without Windows loopback or an Android phone (broadcasts a synthetic 440 Hz metronome beep to a local test receiver):
+<details>
+<summary><strong>🧪 Optional: Standalone Local Protocol Test (For Developers)</strong></summary>
+
+Test clock synchronization and UDP packet streaming locally on one machine without Windows loopback or an Android phone (broadcasts a synthetic 440 Hz metronome beep on LAN port `8081` while the local test client connects to `127.0.0.1:8080`):
 
 ```bash
-# Terminal 1 — Master clock & synthetic 440 Hz metronome broadcaster
+# Terminal 1 — Synthetic 440 Hz metronome server (from AudioSync/ root)
 cargo run --package sync_audio_engine --bin server
 
-# Terminal 2 — Localhost sync client & audio playback
+# Terminal 2 — Localhost sync client & audio output
 cargo run --package sync_audio_engine --bin client
 ```
+
+</details>
 
 ---
 
