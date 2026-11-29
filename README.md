@@ -39,47 +39,42 @@ Unlike simple audio-streaming tools or Bluetooth, every mobile receiver continuo
 
 ## 🏗️ Architecture
 
+AudioSync splits responsibilities cleanly into three modules: a **Windows Hub** that captures audio and serves master time, an **Android Node** that synchronizes its clock and schedules playback, and a **Shared Protocol Engine** that keeps packet framing identical across both.
+
 ```mermaid
 flowchart TB
     subgraph HUB["🖥️ Windows Audio Hub"]
         direction LR
-        CAP["System Loopback<br/>32-Bit Float Capture"]
-        PACK["Packet Pacer<br/>128 Frames · +200 ms"]
-        SEND["Unicast Sender<br/>UDP Port 8081"]
-        TSRV["Precision Time Server<br/>UDP Port 8080"]
-        CAP --> PACK --> SEND
+        CAP["Audio Loopback<br/>32-Bit Capture"]
+        SEND["Pacer & Sender<br/>128 Frames · :8081"]
+        TSRV["Time Server<br/>UDP Port :8080"]
+        CAP --> SEND
     end
 
-    subgraph ENGINE["📦 Shared Protocol Engine"]
-        WIRE["Common Wire Format<br/>Timed Audio Frames & Sync Pings"]
-    end
+    ENGINE["📦 Shared Protocol Engine<br/>Common Audio & Sync Format"]
 
     subgraph NODE["📱 Android Audio Node"]
         direction LR
-        RECV["Packet Receiver<br/>UDP Port 8081"]
-        BUF["Reorder Buffer<br/>Sorted by Play Time"]
-        OUT["🔊 Real-Time Output<br/>Lock-Free Speakers"]
-        SYNC["Clock Sync & OLS<br/>Broadcast → Unicast"]
-        RECV --> BUF --> OUT
+        BUF["Network & Buffer<br/>Port :8081 · Sorted"]
+        OUT["🔊 Audio Output<br/>Lock-Free Speakers"]
+        SYNC["Clock Sync & OLS<br/>Discovery → Unicast"]
+        BUF --> OUT
     end
 
-    SEND -- "Timed Audio (UDP :8081)" --> RECV
-    TSRV <-- "Clock Handshake (UDP :8080)" --> SYNC
-    SYNC -. "Atomic Clock Calibration" .-> OUT
-    ENGINE -. "Shared Protocol Crate" .-> HUB
-    ENGINE -. "Shared Protocol Crate" .-> NODE
+    SEND -- "Audio :8081" --> BUF
+    TSRV <-- "Sync :8080" --> SYNC
+    SYNC -. "Calibration" .-> OUT
+    ENGINE -.-> HUB
+    ENGINE -.-> NODE
 
     style HUB fill:#EFF6FF,stroke:#1E40AF,stroke-width:2px,color:#1E3A8A
-    style ENGINE fill:#FFFBEB,stroke:#B45309,stroke-width:2px,color:#78350F
+    style ENGINE fill:#92400E,stroke:#78350F,stroke-width:2px,color:#FFFFFF
     style NODE fill:#ECFDF5,stroke:#047857,stroke-width:2px,color:#065F46
 
     style CAP fill:#1E40AF,stroke:#1E3A8A,stroke-width:2px,color:#FFFFFF
-    style PACK fill:#1D4ED8,stroke:#1E40AF,stroke-width:2px,color:#FFFFFF
     style SEND fill:#0369A1,stroke:#075985,stroke-width:2px,color:#FFFFFF
     style TSRV fill:#0F766E,stroke:#115E59,stroke-width:2px,color:#FFFFFF
-    style WIRE fill:#92400E,stroke:#78350F,stroke-width:2px,color:#FFFFFF
-    style RECV fill:#047857,stroke:#065F46,stroke-width:2px,color:#FFFFFF
-    style BUF fill:#065F46,stroke:#064E3B,stroke-width:2px,color:#FFFFFF
+    style BUF fill:#047857,stroke:#065F46,stroke-width:2px,color:#FFFFFF
     style OUT fill:#166534,stroke:#14532D,stroke-width:2px,color:#FFFFFF
     style SYNC fill:#5B21B6,stroke:#4C1D95,stroke-width:2px,color:#FFFFFF
 ```
@@ -88,33 +83,30 @@ flowchart TB
 
 ## 📊 Interactive Flowcharts
 
-Click any section below to expand the step-by-step system flow.
+Click any section below to expand its detailed system flow.
 
 <details>
 <summary><strong>1. End-to-End Audio Streaming Pipeline (Hub → Mobile Speakers)</strong></summary>
 
 ```mermaid
 flowchart TB
-    SRC["🎵 Desktop Playback<br/>Windows Audio Mix"] --> PROD
-
     subgraph HUB_PIPE["Hub Processing Stages"]
         direction LR
-        PROD["Capture Thread<br/>Event-Driven Loopback"]
-        CONS["Pacing Thread<br/>128-Frame Datagrams"]
-        PROD -- "Queue (64)" --> CONS
+        SRC["🎵 Desktop Audio<br/>Windows Mix"]
+        PROD["Capture Thread<br/>Event Loopback"]
+        CONS["Pacing Thread<br/>128-Frame Packets"]
+        SRC --> PROD --> CONS
     end
-
-    CONS -- "Unicast UDP (~1 KB on Port 8081)" --> NET
 
     subgraph NODE_PIPE["Mobile Processing Stages"]
         direction LR
-        NET["Network Listener<br/>UDP Port 8081"]
-        MGR["Buffer Manager<br/>Time-Ordered (Max 150)"]
-        DAC["Output Callback<br/>Monotonic Sync Clock"]
-        NET -- "Inbound (100)" --> MGR -- "Ready (100)" --> DAC
+        NET["UDP Listener<br/>Port :8081"]
+        MGR["Buffer Manager<br/>Time-Ordered Queue"]
+        DAC["🔊 Output Callback<br/>Monotonic Clock"]
+        NET --> MGR --> DAC
     end
 
-    DAC --> HW["🔊 Mobile Speakers<br/>Hardware Audio DAC"]
+    CONS -- "Unicast UDP (~1 KB on :8081)" --> NET
 
     style HUB_PIPE fill:#FFF1F2,stroke:#BE123C,stroke-width:2px,color:#881337
     style NODE_PIPE fill:#F0FDFA,stroke:#0F766E,stroke-width:2px,color:#134E4A
@@ -125,7 +117,6 @@ flowchart TB
     style NET fill:#E0E7FF,stroke:#4F46E5,stroke-width:2px,color:#0F172A
     style MGR fill:#E0F2FE,stroke:#0284C7,stroke-width:2px,color:#0F172A
     style DAC fill:#CCFBF1,stroke:#0D9488,stroke-width:2px,color:#0F172A
-    style HW fill:#DCFCE7,stroke:#16A34A,stroke-width:2px,color:#0F172A
 ```
 
 </details>
@@ -136,35 +127,27 @@ flowchart TB
 ```mermaid
 sequenceDiagram
     autonumber
-    participant MUI as 📱 Mobile UI
-    participant MBE as 📱 Mobile Engine
-    participant HBE as 🖥️ Hub Time Server
-    participant HUI as 🖥️ Hub Dashboard
-
-    MUI->>MBE: Tap "CONNECT & SYNC"
+    participant M as 📱 Mobile Node
+    participant H as 🖥️ Windows Hub
+    participant UI as 📊 Live Dashboards
 
     rect rgba(59, 130, 246, 0.12)
-        Note over MBE,HBE: Phase 1 — LAN Broadcast Discovery (50 Pings @ 20 ms)
-        loop Up to 50 Exchanges
-            MBE->>HBE: Broadcast Ping (Client Send Time)
-            HBE->>HUI: Update Active Client List
-            HBE-->>MBE: Unicast Pong (Hub Receive & Send Times)
-            Note right of MBE: Save Hub IP on first reply<br/>Measure round-trip time & offset
-        end
-        Note over MBE: Require ≥ 10 valid replies<br/>Lock initial offset mean
-        MBE->>MUI: Status → "LOCKED TO HUB"
+        Note over M,H: Phase 1 — LAN Discovery (50 Pings @ 20 ms)
+        M->>H: Broadcast Sync Pings
+        H->>UI: Show Node IP Active
+        H-->>M: Unicast Pongs (t2, t3)
+        M->>UI: ≥ 10 Replies → "LOCKED TO HUB"
     end
 
     rect rgba(16, 185, 129, 0.12)
-        Note over MBE,HBE: Phase 2 — Unicast Drift Refinement (Every 500 ms)
+        Note over M,H: Phase 2 — Unicast Drift Sync (Every 500 ms)
         loop While Connected
-            MBE->>HBE: Unicast Ping → Discovered Hub IP
-            HBE-->>MBE: Unicast Pong
-            alt Round-Trip Time under 150 ms
-                Note right of MBE: Update 60-sample rolling window<br/>Solve OLS fit → publish skew & offset
-                MBE->>MUI: Status → "ACTIVE SYNC" + Telemetry
-            else Latency Spike (150 ms or higher)
-                Note right of MBE: Discard outlier sample
+            M->>H: Unicast Ping → Hub IP
+            H-->>M: Unicast Pong
+            alt Latency under 150 ms
+                M->>UI: OLS Fit → "ACTIVE SYNC" (Skew, Offset, RTT)
+            else Spike ≥ 150 ms
+                Note right of M: Discard outlier sample
             end
         end
     end
@@ -177,39 +160,22 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    START(["Click START AUDIO BROADCAST"]) --> CHECK{"Already<br/>Broadcasting?"}
-    CHECK -- "Yes" --> KEEP["Keep Existing Stream<br/>Return Running Status"]
-    CHECK -- "No" --> OUTER["Device Recovery Loop<br/>Open Playback Device"]
+    START(["Start Broadcast"]) --> OUTER["Open Playback Device<br/>Verify 32-Bit Float"]
+    OUTER -- "Unavailable" --> WAIT["Sleep 500 ms<br/>Retry Device"] --> OUTER
+    OUTER -- "Ready" --> INNER["Event Capture Loop<br/>100 ms Timeout"]
 
-    OUTER --> FMT{"32-Bit Float<br/>Format Ready?"}
-    FMT -- "No / Busy" --> WAIT["Sleep 500 ms<br/>Retry Device"] --> OUTER
-    FMT -- "Yes" --> INIT["Start Loopback Stream<br/>Attach Event Handle"]
+    INNER -- "Timeout / Swap" --> RESET["Stop Stream Cleanly<br/>Pause 200 ms"] --> OUTER
+    INNER -- "Audio Ready" --> SIL{"System<br/>Silent?"}
 
-    INIT -- "Failed" --> WAIT
-    INIT -- "Active" --> INNER["Capture Loop<br/>Wait 100 ms Event"]
-
-    INNER --> READ{"Read Audio<br/>Frames"}
-    READ -- "0 Frames" --> INNER
-    READ -- "Timeout / Swap" --> RESET["Stop Stream Cleanly<br/>Pause 200 ms"] --> OUTER
-    READ -- "Frames > 0" --> SILENT{"Audio Output<br/>Silent?"}
-
-    SILENT -- "Yes" --> ZERO["Send Zeroed Frame<br/>Keep Timeline Alive"]
-    SILENT -- "No" --> PCM["Decode Live Samples<br/>Send to Pacer"]
-
-    ZERO --> INNER
-    PCM --> INNER
+    SIL -- "Yes" --> ZERO["Send Zero Buffer<br/>Keep Timeline"] --> INNER
+    SIL -- "No" --> PCM["Forward Samples<br/>Send to Pacer"] --> INNER
 
     style START fill:#1E40AF,stroke:#1E3A8A,stroke-width:2px,color:#FFFFFF
-    style CHECK fill:#5B21B6,stroke:#4C1D95,stroke-width:2px,color:#FFFFFF
-    style KEEP fill:#334155,stroke:#1E293B,stroke-width:2px,color:#FFFFFF
     style OUTER fill:#0369A1,stroke:#075985,stroke-width:2px,color:#FFFFFF
-    style FMT fill:#92400E,stroke:#78350F,stroke-width:2px,color:#FFFFFF
     style WAIT fill:#991B1B,stroke:#7F1D1D,stroke-width:2px,color:#FFFFFF
-    style INIT fill:#0F766E,stroke:#115E59,stroke-width:2px,color:#FFFFFF
-    style INNER fill:#065F46,stroke:#064E3B,stroke-width:2px,color:#FFFFFF
-    style READ fill:#3730A3,stroke:#312E81,stroke-width:2px,color:#FFFFFF
+    style INNER fill:#0F766E,stroke:#115E59,stroke-width:2px,color:#FFFFFF
     style RESET fill:#9A3412,stroke:#7C2D12,stroke-width:2px,color:#FFFFFF
-    style SILENT fill:#6B21A8,stroke:#581C87,stroke-width:2px,color:#FFFFFF
+    style SIL fill:#5B21B6,stroke:#4C1D95,stroke-width:2px,color:#FFFFFF
     style ZERO fill:#475569,stroke:#334155,stroke-width:2px,color:#FFFFFF
     style PCM fill:#166534,stroke:#14532D,stroke-width:2px,color:#FFFFFF
 ```
@@ -221,30 +187,23 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    WAKE(["Audio Callback Triggered"]) --> CONN{"Connected<br/>to Hub?"}
-    CONN -- "No" --> MUTE_A["Output Silence<br/>Idle State"] --> DONE(["Return to Audio DAC"])
-    CONN -- "Yes" --> DRAIN["Drain Ready Queue<br/>Cap at 100 Packets"]
+    WAKE(["Audio Callback"]) --> CONN{"Connected?"}
+    CONN -- "No" --> MUTE_A["Output Silence<br/>Idle Mode"]
+    CONN -- "Yes" --> SYNC["Read Sync Clock<br/>& Ready Queue"]
 
-    DRAIN --> CLOCK["Compute Master Clock<br/>Monotonic + Calibration"]
-    CLOCK --> LATE{"Packet Over<br/>40 ms Late?"}
-
-    LATE -- "Yes" --> DROP["Discard Stale Packet<br/>Prevent Lag"] --> LATE
-    LATE -- "No" --> EARLY{"Empty or Over<br/>10 ms Early?"}
-
-    EARLY -- "Yes" --> MUTE_B["Output Silence<br/>Hold Exact Timing"] --> DONE
-    EARLY -- "No" --> PLAY["Feed Hardware DAC<br/>32-Bit Float / 16-Bit PCM"] --> DONE
+    SYNC --> CHK{"Packet<br/>Timing?"}
+    CHK -- "Over 40 ms Late" --> DROP["Discard Packet<br/>Avoid Lag"] --> CHK
+    CHK -- "Over 10 ms Early" --> MUTE_B["Output Silence<br/>Hold Window"]
+    CHK -- "On Time" --> PLAY["Feed Audio DAC<br/>32-Bit / 16-Bit"]
 
     style WAKE fill:#F3E8FF,stroke:#7E22CE,stroke-width:2px,color:#0F172A
     style CONN fill:#E0E7FF,stroke:#4338CA,stroke-width:2px,color:#0F172A
     style MUTE_A fill:#F1F5F9,stroke:#64748B,stroke-width:2px,color:#0F172A
-    style DRAIN fill:#E0F2FE,stroke:#0284C7,stroke-width:2px,color:#0F172A
-    style CLOCK fill:#CCFBF1,stroke:#0F766E,stroke-width:2px,color:#0F172A
-    style LATE fill:#FEF3C7,stroke:#D97706,stroke-width:2px,color:#0F172A
+    style SYNC fill:#E0F2FE,stroke:#0284C7,stroke-width:2px,color:#0F172A
+    style CHK fill:#FEF3C7,stroke:#D97706,stroke-width:2px,color:#0F172A
     style DROP fill:#FEE2E2,stroke:#DC2626,stroke-width:2px,color:#0F172A
-    style EARLY fill:#FCE7F3,stroke:#DB2777,stroke-width:2px,color:#0F172A
     style MUTE_B fill:#FFEDD5,stroke:#EA580C,stroke-width:2px,color:#0F172A
     style PLAY fill:#DCFCE7,stroke:#16A34A,stroke-width:2px,color:#0F172A
-    style DONE fill:#E2E8F0,stroke:#475569,stroke-width:2px,color:#0F172A
 ```
 
 </details>
