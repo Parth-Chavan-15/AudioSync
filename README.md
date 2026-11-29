@@ -3,7 +3,7 @@
 <h1>🔊 AudioSync</h1>
 
 <p><strong>Sub-Millisecond Synchronized Multi-Room Audio Streaming over LAN</strong><br/>
-Capture live system audio on Windows and stream it in tight sync to Android devices over Wi-Fi — zero cables, zero Bluetooth lag.</p>
+Turn any Windows PC into a wireless audio hub and stream live desktop sound in tight sync to Android devices over Wi-Fi — no cables, no Bluetooth lag.</p>
 
 ![Rust](https://img.shields.io/badge/Rust-2021-CE422B?style=for-the-badge&logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri_2-24C8D8?style=for-the-badge&logo=tauri&logoColor=white)
@@ -20,115 +20,112 @@ Capture live system audio on Windows and stream it in tight sync to Android devi
 
 ## ✨ Overview
 
-**AudioSync** turns a Windows PC into a central **Audio Hub** that captures whatever is playing on your desktop — music, movies, games, or browser audio — and broadcasts microsecond-timed audio frames over UDP to one or more **Android Audio Nodes** on the same Wi-Fi network.
+**AudioSync** is a real-time multi-device audio distribution system built with **Rust** and **Tauri 2**. A **Windows Audio Hub** captures all live system sound (music, movies, games, or browser audio) via shared-mode loopback and streams microsecond-timed audio frames over UDP to one or more **Android Audio Nodes** on the same Wi-Fi network.
 
-Rather than relying on basic buffering that drifts out of phase, each mobile receiver continuously aligns its local clock to the Hub using an **NTP-style handshake paired with Ordinary Least Squares (OLS) linear regression**, compensating for both **network latency** and **hardware clock skew** in real time.
+Unlike simple audio-streaming tools or Bluetooth, every mobile receiver continuously aligns its local clock to the Hub using an **NTP-style handshake paired with Ordinary Least Squares (OLS) linear regression**. This compensates for both **wireless latency** and **hardware clock skew** in real time so every speaker stays locked together.
 
-### Highlights
+### Key Highlights
 
 | Capability | How AudioSync Delivers It |
 | :--- | :--- |
-| **System-Wide Audio Capture** | Captures any desktop audio output cleanly via Windows shared-mode loopback |
-| **Crack-Free Wi-Fi Framing** | Splits audio into compact **128-frame packets** (~1,048 bytes) that fit beneath the 1,472-byte UDP MTU limit |
+| **System-Wide Audio Capture** | Captures all desktop playback cleanly using Windows shared-mode loopback |
+| **Crack-Free Wi-Fi Framing** | Splits audio into compact **128-frame packets** (~1,048 bytes) beneath the 1,472-byte UDP MTU limit |
 | **Continuous Drift Correction** | Tracks both clock offset and clock rate skew every **500 ms** over a rolling 60-sample window |
 | **Lock-Free Audio Playback** | Real-time playback reads monotonic timers and atomic clock state with zero lock contention |
-| **Self-Healing Capture Engine** | Automatically recovers from audio device switches, track changes, and temporary playback pauses |
-| **Unified Wire Protocol** | Desktop hub, mobile receiver, and standalone CLI tools share one strongly typed protocol crate |
+| **Self-Healing Capture Engine** | Automatically recovers from device switches, track changes, and temporary playback pauses |
+| **Unified Wire Protocol** | Desktop hub, mobile receiver, and CLI tools share one strongly typed serialization engine |
 
 ---
 
 ## 🏗️ Architecture
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph HUB["🖥️ Windows Audio Hub"]
-        direction TB
-        CAP["System Audio Loopback<br/>32-bit Float Capture"]
-        PACK["Pacer & Packetizer<br/>128 Frames · +200 ms Schedule"]
+        direction LR
+        CAP["System Loopback<br/>32-Bit Float Capture"]
+        PACK["Packet Pacer<br/>128 Frames · +200 ms"]
+        SEND["Unicast Sender<br/>UDP Port 8081"]
         TSRV["Precision Time Server<br/>UDP Port 8080"]
-        SEND["Unicast Audio Sender<br/>UDP Port 8081"]
         CAP --> PACK --> SEND
     end
 
     subgraph ENGINE["📦 Shared Protocol Engine"]
-        WIRE["Common Wire Format<br/>Audio Frames · Sync Handshakes"]
+        WIRE["Common Wire Format<br/>Timed Audio Frames & Sync Pings"]
     end
 
     subgraph NODE["📱 Android Audio Node"]
-        direction TB
-        SYNC["Clock Sync & Regression<br/>LAN Discovery → Unicast Keepalive"]
-        RECV["Audio Packet Receiver<br/>UDP Port 8081"]
-        BUF["Timed Reorder Buffer<br/>Sorted by Playback Time"]
-        OUT["Real-Time Audio Output<br/>Lock-Free Hardware Playback"]
-        SPK["🔊 Device Speakers"]
-        RECV --> BUF --> OUT --> SPK
+        direction LR
+        RECV["Packet Receiver<br/>UDP Port 8081"]
+        BUF["Reorder Buffer<br/>Sorted by Play Time"]
+        OUT["🔊 Real-Time Output<br/>Lock-Free Speakers"]
+        SYNC["Clock Sync & OLS<br/>Broadcast → Unicast"]
+        RECV --> BUF --> OUT
     end
 
-    SEND -- "Timed PCM Packets (UDP)" --> RECV
-    TSRV <-- "Clock Ping / Pong (UDP)" --> SYNC
+    SEND -- "Timed Audio (UDP :8081)" --> RECV
+    TSRV <-- "Clock Handshake (UDP :8080)" --> SYNC
     SYNC -. "Atomic Clock Calibration" .-> OUT
-    ENGINE -. "Shared Crate" .-> HUB
-    ENGINE -. "Shared Crate" .-> NODE
+    ENGINE -. "Shared Protocol Crate" .-> HUB
+    ENGINE -. "Shared Protocol Crate" .-> NODE
 
-    style HUB fill:#EFF6FF,stroke:#2563EB,stroke-width:2px,color:#1E3A8A
-    style ENGINE fill:#FFFBEB,stroke:#D97706,stroke-width:2px,color:#92400E
-    style NODE fill:#ECFDF5,stroke:#059669,stroke-width:2px,color:#065F46
+    style HUB fill:#EFF6FF,stroke:#1E40AF,stroke-width:2px,color:#1E3A8A
+    style ENGINE fill:#FFFBEB,stroke:#B45309,stroke-width:2px,color:#78350F
+    style NODE fill:#ECFDF5,stroke:#047857,stroke-width:2px,color:#065F46
 
-    style CAP fill:#1D4ED8,stroke:#1E40AF,color:#FFFFFF
-    style PACK fill:#2563EB,stroke:#1D4ED8,color:#FFFFFF
-    style TSRV fill:#0284C7,stroke:#0369A1,color:#FFFFFF
-    style SEND fill:#0EA5E9,stroke:#0284C7,color:#FFFFFF
-    style WIRE fill:#D97706,stroke:#B45309,color:#FFFFFF
-    style SYNC fill:#7C3AED,stroke:#6D28D9,color:#FFFFFF
-    style RECV fill:#0D9488,stroke:#0F766E,color:#FFFFFF
-    style BUF fill:#059669,stroke:#047857,color:#FFFFFF
-    style OUT fill:#10B981,stroke:#059669,color:#FFFFFF
-    style SPK fill:#047857,stroke:#065F46,color:#FFFFFF
+    style CAP fill:#1E40AF,stroke:#1E3A8A,stroke-width:2px,color:#FFFFFF
+    style PACK fill:#1D4ED8,stroke:#1E40AF,stroke-width:2px,color:#FFFFFF
+    style SEND fill:#0369A1,stroke:#075985,stroke-width:2px,color:#FFFFFF
+    style TSRV fill:#0F766E,stroke:#115E59,stroke-width:2px,color:#FFFFFF
+    style WIRE fill:#92400E,stroke:#78350F,stroke-width:2px,color:#FFFFFF
+    style RECV fill:#047857,stroke:#065F46,stroke-width:2px,color:#FFFFFF
+    style BUF fill:#065F46,stroke:#064E3B,stroke-width:2px,color:#FFFFFF
+    style OUT fill:#166534,stroke:#14532D,stroke-width:2px,color:#FFFFFF
+    style SYNC fill:#5B21B6,stroke:#4C1D95,stroke-width:2px,color:#FFFFFF
 ```
 
 ---
 
 ## 📊 Interactive Flowcharts
 
-Expand any diagram below to inspect how data, timing, and recovery flow through the system.
+Click any section below to expand the step-by-step system flow.
 
 <details>
 <summary><strong>1. End-to-End Audio Streaming Pipeline (Hub → Mobile Speakers)</strong></summary>
 
 ```mermaid
-flowchart LR
-    SRC["🎵 Desktop Audio Playback"] --> PROD
+flowchart TB
+    SRC["🎵 Desktop Playback<br/>Windows Audio Mix"] --> PROD
 
     subgraph HUB_PIPE["Hub Processing Stages"]
-        direction TB
-        PROD["Capture Thread<br/>Event-Driven Windows Loopback<br/>Auto-Recovery & Silence Detection"]
-        CONS["Pacing Thread<br/>Tracks Timeline & 5 s Client Timeout<br/>Packs 128-Frame Datagrams"]
-        PROD -- "Bounded Queue (64)" --> CONS
+        direction LR
+        PROD["Capture Thread<br/>Event-Driven Loopback"]
+        CONS["Pacing Thread<br/>128-Frame Datagrams"]
+        PROD -- "Queue (64)" --> CONS
     end
 
-    CONS -- "Unicast UDP Datagrams<br/>~1 KB on Port 8081" --> NET
+    CONS -- "Unicast UDP (~1 KB on Port 8081)" --> NET
 
     subgraph NODE_PIPE["Mobile Processing Stages"]
-        direction TB
-        NET["Network Listener Thread<br/>Receives UDP Audio (100 ms Timeout)"]
-        MGR["Buffer Manager Thread<br/>Time-Ordered Staging (Max 150)<br/>Drops Packets Over 40 ms Late"]
-        DAC["Real-Time Output Callback<br/>100-Packet Queue · Monotonic Clock<br/>Waits Silently if Over 10 ms Early"]
-        NET -- "Inbound Queue (100)" --> MGR
-        MGR -- "Ready Queue (100)<br/>Within 50 ms Lead Window" --> DAC
+        direction LR
+        NET["Network Listener<br/>UDP Port 8081"]
+        MGR["Buffer Manager<br/>Time-Ordered (Max 150)"]
+        DAC["Output Callback<br/>Monotonic Sync Clock"]
+        NET -- "Inbound (100)" --> MGR -- "Ready (100)" --> DAC
     end
 
-    DAC --> HW["🔊 Android Audio Hardware"]
+    DAC --> HW["🔊 Mobile Speakers<br/>Hardware Audio DAC"]
 
-    style HUB_PIPE fill:#FFF1F2,stroke:#E11D48,stroke-width:2px,color:#881337
-    style NODE_PIPE fill:#F0FDFA,stroke:#0D9488,stroke-width:2px,color:#134E4A
+    style HUB_PIPE fill:#FFF1F2,stroke:#BE123C,stroke-width:2px,color:#881337
+    style NODE_PIPE fill:#F0FDFA,stroke:#0F766E,stroke-width:2px,color:#134E4A
 
-    style SRC fill:#F59E0B,stroke:#D97706,color:#FFFFFF
-    style PROD fill:#E11D48,stroke:#BE123C,color:#FFFFFF
-    style CONS fill:#F97316,stroke:#EA580C,color:#FFFFFF
-    style NET fill:#6366F1,stroke:#4F46E5,color:#FFFFFF
-    style MGR fill:#0891B2,stroke:#0E7490,color:#FFFFFF
-    style DAC fill:#0D9488,stroke:#0F766E,color:#FFFFFF
-    style HW fill:#16A34A,stroke:#15803D,color:#FFFFFF
+    style SRC fill:#FEF3C7,stroke:#D97706,stroke-width:2px,color:#0F172A
+    style PROD fill:#FFE4E6,stroke:#E11D48,stroke-width:2px,color:#0F172A
+    style CONS fill:#FFEDD5,stroke:#EA580C,stroke-width:2px,color:#0F172A
+    style NET fill:#E0E7FF,stroke:#4F46E5,stroke-width:2px,color:#0F172A
+    style MGR fill:#E0F2FE,stroke:#0284C7,stroke-width:2px,color:#0F172A
+    style DAC fill:#CCFBF1,stroke:#0D9488,stroke-width:2px,color:#0F172A
+    style HW fill:#DCFCE7,stroke:#16A34A,stroke-width:2px,color:#0F172A
 ```
 
 </details>
@@ -147,27 +144,27 @@ sequenceDiagram
     MUI->>MBE: Tap "CONNECT & SYNC"
 
     rect rgba(59, 130, 246, 0.12)
-        Note over MBE,HBE: Phase 1 — LAN Broadcast Discovery & Initial Calibration (50 Pings @ 20 ms)
+        Note over MBE,HBE: Phase 1 — LAN Broadcast Discovery (50 Pings @ 20 ms)
         loop Up to 50 Exchanges
-            MBE->>HBE: LAN Broadcast Sync Ping (Client Send Time)
-            HBE->>HUI: Notify Dashboard (Client IP Active)
-            HBE-->>MBE: Unicast Sync Pong (Hub Receive & Send Times)
-            Note right of MBE: Capture Hub IP from first reply<br/>Compute round-trip time & clock offset
+            MBE->>HBE: Broadcast Ping (Client Send Time)
+            HBE->>HUI: Update Active Client List
+            HBE-->>MBE: Unicast Pong (Hub Receive & Send Times)
+            Note right of MBE: Save Hub IP on first reply<br/>Measure round-trip time & offset
         end
-        Note over MBE: Require at least 10 valid replies<br/>Set initial clock offset mean (Skew = 1.0)
+        Note over MBE: Require ≥ 10 valid replies<br/>Lock initial offset mean
         MBE->>MUI: Status → "LOCKED TO HUB"
     end
 
     rect rgba(16, 185, 129, 0.12)
-        Note over MBE,HBE: Phase 2 — Continuous Unicast Drift Tracking (Every 500 ms)
+        Note over MBE,HBE: Phase 2 — Unicast Drift Refinement (Every 500 ms)
         loop While Connected
-            MBE->>HBE: Unicast Sync Ping → Discovered Hub IP
-            HBE-->>MBE: Unicast Sync Pong
+            MBE->>HBE: Unicast Ping → Discovered Hub IP
+            HBE-->>MBE: Unicast Pong
             alt Round-Trip Time under 150 ms
-                Note right of MBE: Append to 60-point rolling window (~30 s)<br/>Fit OLS line → updated skew & offset<br/>Publish lock-free to audio thread
-                MBE->>MUI: Telemetry → "ACTIVE SYNC" + Skew / Offset / Latency
-            else Network Spike (150 ms or higher)
-                Note right of MBE: Reject outlier to protect clock stability
+                Note right of MBE: Update 60-sample rolling window<br/>Solve OLS fit → publish skew & offset
+                MBE->>MUI: Status → "ACTIVE SYNC" + Telemetry
+            else Latency Spike (150 ms or higher)
+                Note right of MBE: Discard outlier sample
             end
         end
     end
@@ -180,41 +177,41 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    START(["User Clicks START AUDIO BROADCAST"]) --> CHECK_ACTIVE{"Broadcast Already<br/>Active?"}
-    CHECK_ACTIVE -- "Yes" --> ALREADY["Keep Existing Stream Running"]
-    CHECK_ACTIVE -- "No" --> OUTER["Enter Device Recovery Loop<br/>Open Default Windows Playback Device"]
+    START(["Click START AUDIO BROADCAST"]) --> CHECK{"Already<br/>Broadcasting?"}
+    CHECK -- "Yes" --> KEEP["Keep Existing Stream<br/>Return Running Status"]
+    CHECK -- "No" --> OUTER["Device Recovery Loop<br/>Open Playback Device"]
 
-    OUTER --> FMT{"32-Bit Float<br/>Audio Format?"}
-    FMT -- "No / Unavailable" --> RETRY["Wait 500 ms & Retry"] --> OUTER
-    FMT -- "Yes" --> INIT["Initialize Event-Driven Loopback<br/>Start Audio Stream"]
+    OUTER --> FMT{"32-Bit Float<br/>Format Ready?"}
+    FMT -- "No / Busy" --> WAIT["Sleep 500 ms<br/>Retry Device"] --> OUTER
+    FMT -- "Yes" --> INIT["Start Loopback Stream<br/>Attach Event Handle"]
 
-    INIT -- "Init Failed" --> RETRY
-    INIT -- "Stream Live" --> INNER["Enter Real-Time Capture Loop<br/>Wait Up to 100 ms per Audio Event"]
+    INIT -- "Failed" --> WAIT
+    INIT -- "Active" --> INNER["Capture Loop<br/>Wait 100 ms Event"]
 
-    INNER --> READ{"Read Captured<br/>Audio Frames"}
-    READ -- "Zero Frames" --> INNER
-    READ -- "Timeout or Device Change" --> CLEANUP["Stop Stream Safely<br/>Pause 200 ms"] --> OUTER
-    READ -- "Audio Ready" --> SILENCE{"System Output<br/>Silent?"}
+    INNER --> READ{"Read Audio<br/>Frames"}
+    READ -- "0 Frames" --> INNER
+    READ -- "Timeout / Swap" --> RESET["Stop Stream Cleanly<br/>Pause 200 ms"] --> OUTER
+    READ -- "Frames > 0" --> SILENT{"Audio Output<br/>Silent?"}
 
-    SILENCE -- "Yes" --> ZERO_BUF["Forward Zeroed Buffer<br/>(Keeps Timeline Continuous)"]
-    SILENCE -- "No" --> LIVE_PCM["Decode Live Float Samples<br/>Forward to Pacing Thread"]
+    SILENT -- "Yes" --> ZERO["Send Zeroed Frame<br/>Keep Timeline Alive"]
+    SILENT -- "No" --> PCM["Decode Live Samples<br/>Send to Pacer"]
 
-    ZERO_BUF --> INNER
-    LIVE_PCM --> INNER
+    ZERO --> INNER
+    PCM --> INNER
 
-    style START fill:#2563EB,stroke:#1D4ED8,color:#FFFFFF
-    style CHECK_ACTIVE fill:#7C3AED,stroke:#6D28D9,color:#FFFFFF
-    style ALREADY fill:#64748B,stroke:#475569,color:#FFFFFF
-    style OUTER fill:#0EA5E9,stroke:#0284C7,color:#FFFFFF
-    style FMT fill:#D97706,stroke:#B45309,color:#FFFFFF
-    style RETRY fill:#DC2626,stroke:#B91C1C,color:#FFFFFF
-    style INIT fill:#0D9488,stroke:#0F766E,color:#FFFFFF
-    style INNER fill:#059669,stroke:#047857,color:#FFFFFF
-    style READ fill:#4F46E5,stroke:#4338CA,color:#FFFFFF
-    style CLEANUP fill:#EA580C,stroke:#C2410C,color:#FFFFFF
-    style SILENCE fill:#9333EA,stroke:#7E22CE,color:#FFFFFF
-    style ZERO_BUF fill:#475569,stroke:#334155,color:#FFFFFF
-    style LIVE_PCM fill:#16A34A,stroke:#15803D,color:#FFFFFF
+    style START fill:#1E40AF,stroke:#1E3A8A,stroke-width:2px,color:#FFFFFF
+    style CHECK fill:#5B21B6,stroke:#4C1D95,stroke-width:2px,color:#FFFFFF
+    style KEEP fill:#334155,stroke:#1E293B,stroke-width:2px,color:#FFFFFF
+    style OUTER fill:#0369A1,stroke:#075985,stroke-width:2px,color:#FFFFFF
+    style FMT fill:#92400E,stroke:#78350F,stroke-width:2px,color:#FFFFFF
+    style WAIT fill:#991B1B,stroke:#7F1D1D,stroke-width:2px,color:#FFFFFF
+    style INIT fill:#0F766E,stroke:#115E59,stroke-width:2px,color:#FFFFFF
+    style INNER fill:#065F46,stroke:#064E3B,stroke-width:2px,color:#FFFFFF
+    style READ fill:#3730A3,stroke:#312E81,stroke-width:2px,color:#FFFFFF
+    style RESET fill:#9A3412,stroke:#7C2D12,stroke-width:2px,color:#FFFFFF
+    style SILENT fill:#6B21A8,stroke:#581C87,stroke-width:2px,color:#FFFFFF
+    style ZERO fill:#475569,stroke:#334155,stroke-width:2px,color:#FFFFFF
+    style PCM fill:#166534,stroke:#14532D,stroke-width:2px,color:#FFFFFF
 ```
 
 </details>
@@ -224,30 +221,30 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    WAKE(["Hardware Audio Callback Fired"]) --> CONN{"Connected to<br/>Audio Hub?"}
-    CONN -- "No" --> MUTE_OFF["Output Silence"] --> DONE(["Return Buffer to DAC"])
-    CONN -- "Yes" --> PULL["Pull Ready Packets into Queue (Max 100)"]
+    WAKE(["Audio Callback Triggered"]) --> CONN{"Connected<br/>to Hub?"}
+    CONN -- "No" --> MUTE_A["Output Silence<br/>Idle State"] --> DONE(["Return to Audio DAC"])
+    CONN -- "Yes" --> DRAIN["Drain Ready Queue<br/>Cap at 100 Packets"]
 
-    PULL --> CLOCK["Compute Synchronized Master Clock<br/>Using Monotonic Timer + Atomic Calibration"]
-    CLOCK --> LATE{"Oldest Packet Over<br/>40 ms Behind?"}
+    DRAIN --> CLOCK["Compute Master Clock<br/>Monotonic + Calibration"]
+    CLOCK --> LATE{"Packet Over<br/>40 ms Late?"}
 
-    LATE -- "Yes" --> DROP["Discard Late Packet"] --> LATE
-    LATE -- "No" --> READY{"Queue Empty or Packet<br/>Over 10 ms Early?"}
+    LATE -- "Yes" --> DROP["Discard Stale Packet<br/>Prevent Lag"] --> LATE
+    LATE -- "No" --> EARLY{"Empty or Over<br/>10 ms Early?"}
 
-    READY -- "Yes (Hold Timing)" --> MUTE_WAIT["Output Silence Until Window Opens"] --> DONE
-    READY -- "No (Play Now)" --> PLAY["Write Samples to Hardware Buffer<br/>(32-Bit Float or Clamped 16-Bit PCM)"] --> DONE
+    EARLY -- "Yes" --> MUTE_B["Output Silence<br/>Hold Exact Timing"] --> DONE
+    EARLY -- "No" --> PLAY["Feed Hardware DAC<br/>32-Bit Float / 16-Bit PCM"] --> DONE
 
-    style WAKE fill:#7C3AED,stroke:#6D28D9,color:#FFFFFF
-    style CONN fill:#4F46E5,stroke:#4338CA,color:#FFFFFF
-    style MUTE_OFF fill:#64748B,stroke:#475569,color:#FFFFFF
-    style PULL fill:#0284C7,stroke:#0369A1,color:#FFFFFF
-    style CLOCK fill:#0D9488,stroke:#0F766E,color:#FFFFFF
-    style LATE fill:#D97706,stroke:#B45309,color:#FFFFFF
-    style DROP fill:#DC2626,stroke:#B91C1C,color:#FFFFFF
-    style READY fill:#EC4899,stroke:#DB2777,color:#FFFFFF
-    style MUTE_WAIT fill:#F59E0B,stroke:#D97706,color:#FFFFFF
-    style PLAY fill:#16A34A,stroke:#15803D,color:#FFFFFF
-    style DONE fill:#1E293B,stroke:#0F172A,color:#FFFFFF
+    style WAKE fill:#F3E8FF,stroke:#7E22CE,stroke-width:2px,color:#0F172A
+    style CONN fill:#E0E7FF,stroke:#4338CA,stroke-width:2px,color:#0F172A
+    style MUTE_A fill:#F1F5F9,stroke:#64748B,stroke-width:2px,color:#0F172A
+    style DRAIN fill:#E0F2FE,stroke:#0284C7,stroke-width:2px,color:#0F172A
+    style CLOCK fill:#CCFBF1,stroke:#0F766E,stroke-width:2px,color:#0F172A
+    style LATE fill:#FEF3C7,stroke:#D97706,stroke-width:2px,color:#0F172A
+    style DROP fill:#FEE2E2,stroke:#DC2626,stroke-width:2px,color:#0F172A
+    style EARLY fill:#FCE7F3,stroke:#DB2777,stroke-width:2px,color:#0F172A
+    style MUTE_B fill:#FFEDD5,stroke:#EA580C,stroke-width:2px,color:#0F172A
+    style PLAY fill:#DCFCE7,stroke:#16A34A,stroke-width:2px,color:#0F172A
+    style DONE fill:#E2E8F0,stroke:#475569,stroke-width:2px,color:#0F172A
 ```
 
 </details>
@@ -265,13 +262,13 @@ $$\text{RTT} = (t_4 - t_1) - (t_3 - t_2)$$
 
 $$\text{Offset} = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
 
-During ongoing playback, the mobile node keeps a **60-sample rolling window** (~30 seconds of history), rejects Wi-Fi latency spikes ($\text{RTT} \ge 150\text{ ms}$), and solves an **Ordinary Least Squares** linear fit:
+During ongoing playback, the mobile node maintains a **60-sample rolling window** (~30 seconds of history), rejects Wi-Fi latency spikes ($\text{RTT} \ge 150\text{ ms}$), and solves an **Ordinary Least Squares** linear fit:
 
 $$\text{Master Time} = \text{Local Time} + \theta + (\alpha - 1) \cdot (\text{Local Time} - t_0)$$
 
 - **Clock Skew ($\alpha$):** Compensates for crystal oscillator speed differences between PC and phone hardware ($\approx 1.0000000$).
 - **Base Offset ($\theta$):** Aligns the microsecond baseline between both devices.
-- **Lock-Free Calibration Updates:** Computed parameters are written atomically so the real-time audio callback never stalls waiting on a mutex.
+- **Lock-Free Updates:** Computed calibration parameters are published atomically so the real-time audio callback never stalls waiting on a mutex.
 
 </details>
 
@@ -282,7 +279,7 @@ Every audio datagram is sized carefully for wireless reliability:
 
 - **128 stereo frames per packet** at 32-bit float = **1,024 bytes** of raw audio data (+ ~24 bytes of binary header overhead = **~1,048 bytes total**).
 - Staying cleanly beneath the **1,472-byte** standard Ethernet/Wi-Fi UDP payload limit guarantees **zero IP fragmentation** — eliminating silent packet drops and audio crackling caused by lost fragments.
-- Each packet schedules playback **200 ms ahead** of capture time, giving the receiver enough headroom to reorder packets, absorb wireless jitter, and play simultaneously across multiple devices.
+- Each packet schedules playback **200 ms ahead** of capture time, giving receivers enough headroom to reorder packets, absorb wireless jitter, and play simultaneously across devices.
 
 </details>
 
@@ -291,7 +288,7 @@ Every audio datagram is sized carefully for wireless reliability:
 
 - **Native Android Context Initialization:** On startup, the mobile backend attaches to the Android runtime and initializes the application context required for low-latency native audio streams (`AAudio` / `Oboe`), plus NDK linkage safeguards for Android builds.
 - **Broadcast-Once Discovery, Unicast Keepalive:** The phone only broadcasts on `255.255.255.255` during initial Hub discovery; once the Hub responds, all 500 ms sync pings switch strictly to **unicast** to avoid flooding the Wi-Fi network.
-- **Format Flexibility:** Automatically adapts to either **32-bit float** or **16-bit integer** hardware output streams depending on the Android device's audio driver.
+- **Hardware Format Flexibility:** Automatically adapts to either **32-bit float** or **16-bit integer** hardware output streams depending on the Android device's audio driver.
 
 </details>
 
