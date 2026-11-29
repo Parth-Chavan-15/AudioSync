@@ -6,11 +6,11 @@
 Turn any Windows PC into a wireless audio hub and stream live desktop sound in tight sync to Android devices over Wi-Fi — zero cables, zero Bluetooth lag.</p>
 
 ![Rust](https://img.shields.io/badge/Rust-2021-C2410C?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)
-![Tauri](https://img.shields.io/badge/Tauri-2.0-0284C7?style=for-the-badge&logo=tauri&logoColor=white&labelColor=0F172A)
+![Tauri](https://img.shields.io/badge/Tauri-2-0284C7?style=for-the-badge&logo=tauri&logoColor=white&labelColor=0F172A)
 ![React](https://img.shields.io/badge/React-19-0F766E?style=for-the-badge&logo=react&logoColor=61DAFB&labelColor=0F172A)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.8-1D4ED8?style=for-the-badge&logo=typescript&logoColor=white&labelColor=0F172A)
+![TypeScript](https://img.shields.io/badge/TS-5.8-1D4ED8?style=for-the-badge&logo=typescript&logoColor=white&labelColor=0F172A)
 ![Windows](https://img.shields.io/badge/Windows-WASAPI-4338CA?style=for-the-badge&logo=windows&logoColor=white&labelColor=0F172A)
-![Android](https://img.shields.io/badge/Android-AAudio%20%2F%20Oboe-059669?style=for-the-badge&logo=android&logoColor=white&labelColor=0F172A)
+![Android](https://img.shields.io/badge/Android-AAudio-059669?style=for-the-badge&logo=android&logoColor=white&labelColor=0F172A)
 
 [Overview](#-overview) · [Architecture](#-architecture) · [Flowcharts](#-interactive-flowcharts) · [Deep Dive](#-engineering-deep-dive) · [Project Structure](#-project-structure) · [Quick Start](#-quick-start)
 
@@ -155,7 +155,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    subgraph SETUP["🔧 Device Setup & Recovery"]
+    subgraph SETUP["🔧 Setup & Recovery"]
         direction TB
         START(["Start Broadcast"])
         OUTER["Open Playback Device<br/>Verify 32-Bit Float"]
@@ -164,7 +164,7 @@ flowchart LR
         OUTER -- "Busy" --> WAIT --> OUTER
     end
 
-    subgraph CAPTURE["🎙️ Real-Time Capture Loop"]
+    subgraph CAPTURE["🎙️ Capture Loop"]
         direction TB
         INNER["Event Capture Loop<br/>100 ms Timeout"]
         PCM["Forward Live PCM<br/>Send to Pacer"]
