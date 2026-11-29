@@ -1,0 +1,29 @@
+# ── Rust build artifacts ───────────────────────────────────────────────────
+target/
+Cargo.lock
+
+# ── Node / npm ──────────────────────────────────────────────────────────────
+node_modules/
+dist/
+
+# ── Tauri generated ─────────────────────────────────────────────────────────
+# Android Gradle build outputs (not sources)
+audio_node_mobile/src-tauri/gen/android/app/build/
+audio_node_mobile/src-tauri/gen/android/buildSrc/build/
+audio_node_mobile/src-tauri/gen/android/buildSrc/.gradle/
+audio_node_mobile/src-tauri/gen/android/.gradle/
+audio_node_mobile/src-tauri/gen/android/build/
+# Keep gen/android sources (Rust.kt, build.gradle.kts, etc.) — these are
+# checked in by Tauri and must stay in the repo.
+
+# ── Misc scratch files (personal notes, old revisions) ──────────────────────
+AudioSync/
+
+# ── OS ──────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ── IDEs ─────────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp

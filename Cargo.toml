@@ -1,0 +1,10 @@
+[workspace]
+# Rust workspace — all three crates share one Cargo.lock and resolver.
+# `audio_hub` and `audio_node_mobile` import shared protocol types from
+# `sync_audio_engine` via path dependency; no struct duplication.
+members = [
+    "audio_hub/src-tauri",
+    "audio_node_mobile/src-tauri",
+    "sync_audio_engine",
+]
+resolver = "2"
