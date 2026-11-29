@@ -42,41 +42,41 @@ Unlike simple audio-streaming tools or Bluetooth, every mobile receiver continuo
 AudioSync splits responsibilities cleanly into three modules: a **Windows Hub** that captures audio and serves master time, an **Android Node** that synchronizes its clock and schedules playback, and a **Shared Protocol Engine** that keeps packet framing identical across both.
 
 ```mermaid
-flowchart TB
+flowchart LR
     subgraph HUB["🖥️ Windows Audio Hub"]
-        direction LR
+        direction TB
         CAP["Audio Loopback<br/>32-Bit Capture"]
         SEND["Pacer & Sender<br/>128 Frames · :8081"]
         TSRV["Time Server<br/>UDP Port :8080"]
         CAP --> SEND
     end
 
-    ENGINE["📦 Shared Protocol Engine<br/>Common Audio & Sync Format"]
+    ENGINE["📦 Shared Engine<br/>Common Wire Format"]
 
     subgraph NODE["📱 Android Audio Node"]
-        direction LR
+        direction TB
         BUF["Network & Buffer<br/>Port :8081 · Sorted"]
         OUT["🔊 Audio Output<br/>Lock-Free Speakers"]
         SYNC["Clock Sync & OLS<br/>Discovery → Unicast"]
         BUF --> OUT
+        SYNC -. "Calibration" .-> OUT
     end
 
     SEND -- "Audio :8081" --> BUF
     TSRV <-- "Sync :8080" --> SYNC
-    SYNC -. "Calibration" .-> OUT
-    ENGINE -.-> HUB
+    HUB -.-> ENGINE
     ENGINE -.-> NODE
 
-    style HUB fill:#EFF6FF,stroke:#1E40AF,stroke-width:2px,color:#1E3A8A
-    style ENGINE fill:#92400E,stroke:#78350F,stroke-width:2px,color:#FFFFFF
-    style NODE fill:#ECFDF5,stroke:#047857,stroke-width:2px,color:#065F46
+    style HUB fill:rgba(59,130,246,0.12),stroke:#3B82F6,stroke-width:2px
+    style NODE fill:rgba(16,185,129,0.12),stroke:#10B981,stroke-width:2px
+    style ENGINE fill:#92400E,stroke:#D97706,stroke-width:2px,color:#FFFFFF
 
-    style CAP fill:#1E40AF,stroke:#1E3A8A,stroke-width:2px,color:#FFFFFF
-    style SEND fill:#0369A1,stroke:#075985,stroke-width:2px,color:#FFFFFF
-    style TSRV fill:#0F766E,stroke:#115E59,stroke-width:2px,color:#FFFFFF
-    style BUF fill:#047857,stroke:#065F46,stroke-width:2px,color:#FFFFFF
-    style OUT fill:#166534,stroke:#14532D,stroke-width:2px,color:#FFFFFF
-    style SYNC fill:#5B21B6,stroke:#4C1D95,stroke-width:2px,color:#FFFFFF
+    style CAP fill:#1E40AF,stroke:#60A5FA,stroke-width:2px,color:#FFFFFF
+    style SEND fill:#0369A1,stroke:#38BDF8,stroke-width:2px,color:#FFFFFF
+    style TSRV fill:#0F766E,stroke:#2DD4BF,stroke-width:2px,color:#FFFFFF
+    style BUF fill:#047857,stroke:#34D399,stroke-width:2px,color:#FFFFFF
+    style OUT fill:#166534,stroke:#4ADE80,stroke-width:2px,color:#FFFFFF
+    style SYNC fill:#5B21B6,stroke:#A78BFA,stroke-width:2px,color:#FFFFFF
 ```
 
 ---
@@ -89,9 +89,9 @@ Click any section below to expand its detailed system flow.
 <summary><strong>1. End-to-End Audio Streaming Pipeline (Hub → Mobile Speakers)</strong></summary>
 
 ```mermaid
-flowchart TB
+flowchart LR
     subgraph HUB_PIPE["Hub Processing Stages"]
-        direction LR
+        direction TB
         SRC["🎵 Desktop Audio<br/>Windows Mix"]
         PROD["Capture Thread<br/>Event Loopback"]
         CONS["Pacing Thread<br/>128-Frame Packets"]
@@ -99,24 +99,24 @@ flowchart TB
     end
 
     subgraph NODE_PIPE["Mobile Processing Stages"]
-        direction LR
+        direction TB
         NET["UDP Listener<br/>Port :8081"]
         MGR["Buffer Manager<br/>Time-Ordered Queue"]
         DAC["🔊 Output Callback<br/>Monotonic Clock"]
         NET --> MGR --> DAC
     end
 
-    CONS -- "Unicast UDP (~1 KB on :8081)" --> NET
+    CONS -- "Unicast UDP<br/>~1 KB on :8081" --> NET
 
-    style HUB_PIPE fill:#FFF1F2,stroke:#BE123C,stroke-width:2px,color:#881337
-    style NODE_PIPE fill:#F0FDFA,stroke:#0F766E,stroke-width:2px,color:#134E4A
+    style HUB_PIPE fill:rgba(244,63,94,0.12),stroke:#F43F5E,stroke-width:2px
+    style NODE_PIPE fill:rgba(20,184,166,0.12),stroke:#14B8A6,stroke-width:2px
 
-    style SRC fill:#FEF3C7,stroke:#D97706,stroke-width:2px,color:#0F172A
-    style PROD fill:#FFE4E6,stroke:#E11D48,stroke-width:2px,color:#0F172A
-    style CONS fill:#FFEDD5,stroke:#EA580C,stroke-width:2px,color:#0F172A
-    style NET fill:#E0E7FF,stroke:#4F46E5,stroke-width:2px,color:#0F172A
-    style MGR fill:#E0F2FE,stroke:#0284C7,stroke-width:2px,color:#0F172A
-    style DAC fill:#CCFBF1,stroke:#0D9488,stroke-width:2px,color:#0F172A
+    style SRC fill:#B45309,stroke:#FBBF24,stroke-width:2px,color:#FFFFFF
+    style PROD fill:#BE123C,stroke:#FB7185,stroke-width:2px,color:#FFFFFF
+    style CONS fill:#C2410C,stroke:#FB923C,stroke-width:2px,color:#FFFFFF
+    style NET fill:#4338CA,stroke:#818CF8,stroke-width:2px,color:#FFFFFF
+    style MGR fill:#0E7490,stroke:#22D3EE,stroke-width:2px,color:#FFFFFF
+    style DAC fill:#047857,stroke:#34D399,stroke-width:2px,color:#FFFFFF
 ```
 
 </details>
@@ -159,25 +159,25 @@ sequenceDiagram
 <summary><strong>3. Hub Audio Capture & Self-Healing Recovery Lifecycle</strong></summary>
 
 ```mermaid
-flowchart TD
+flowchart LR
     START(["Start Broadcast"]) --> OUTER["Open Playback Device<br/>Verify 32-Bit Float"]
     OUTER -- "Unavailable" --> WAIT["Sleep 500 ms<br/>Retry Device"] --> OUTER
     OUTER -- "Ready" --> INNER["Event Capture Loop<br/>100 ms Timeout"]
 
-    INNER -- "Timeout / Swap" --> RESET["Stop Stream Cleanly<br/>Pause 200 ms"] --> OUTER
+    INNER -- "Timeout / Swap" --> RESET["Reset Stream<br/>Pause 200 ms"] --> OUTER
     INNER -- "Audio Ready" --> SIL{"System<br/>Silent?"}
 
-    SIL -- "Yes" --> ZERO["Send Zero Buffer<br/>Keep Timeline"] --> INNER
     SIL -- "No" --> PCM["Forward Samples<br/>Send to Pacer"] --> INNER
+    SIL -- "Yes" --> ZERO["Send Zero Buffer<br/>Keep Timeline"] --> INNER
 
-    style START fill:#1E40AF,stroke:#1E3A8A,stroke-width:2px,color:#FFFFFF
-    style OUTER fill:#0369A1,stroke:#075985,stroke-width:2px,color:#FFFFFF
-    style WAIT fill:#991B1B,stroke:#7F1D1D,stroke-width:2px,color:#FFFFFF
-    style INNER fill:#0F766E,stroke:#115E59,stroke-width:2px,color:#FFFFFF
-    style RESET fill:#9A3412,stroke:#7C2D12,stroke-width:2px,color:#FFFFFF
-    style SIL fill:#5B21B6,stroke:#4C1D95,stroke-width:2px,color:#FFFFFF
-    style ZERO fill:#475569,stroke:#334155,stroke-width:2px,color:#FFFFFF
-    style PCM fill:#166534,stroke:#14532D,stroke-width:2px,color:#FFFFFF
+    style START fill:#1E40AF,stroke:#60A5FA,stroke-width:2px,color:#FFFFFF
+    style OUTER fill:#0369A1,stroke:#38BDF8,stroke-width:2px,color:#FFFFFF
+    style WAIT fill:#991B1B,stroke:#F87171,stroke-width:2px,color:#FFFFFF
+    style INNER fill:#0F766E,stroke:#2DD4BF,stroke-width:2px,color:#FFFFFF
+    style RESET fill:#9A3412,stroke:#FB923C,stroke-width:2px,color:#FFFFFF
+    style SIL fill:#5B21B6,stroke:#A78BFA,stroke-width:2px,color:#FFFFFF
+    style PCM fill:#166534,stroke:#4ADE80,stroke-width:2px,color:#FFFFFF
+    style ZERO fill:#334155,stroke:#94A3B8,stroke-width:2px,color:#FFFFFF
 ```
 
 </details>
@@ -186,24 +186,24 @@ flowchart TD
 <summary><strong>4. Mobile Real-Time Playback Decision Tree</strong></summary>
 
 ```mermaid
-flowchart TD
+flowchart LR
     WAKE(["Audio Callback"]) --> CONN{"Connected?"}
-    CONN -- "No" --> MUTE_A["Output Silence<br/>Idle Mode"]
     CONN -- "Yes" --> SYNC["Read Sync Clock<br/>& Ready Queue"]
+    CONN -- "No" --> MUTE_A["Output Silence<br/>Idle Mode"]
 
     SYNC --> CHK{"Packet<br/>Timing?"}
+    CHK -- "On Time" --> PLAY["Feed Audio DAC<br/>32-Bit / 16-Bit"]
     CHK -- "Over 40 ms Late" --> DROP["Discard Packet<br/>Avoid Lag"] --> CHK
     CHK -- "Over 10 ms Early" --> MUTE_B["Output Silence<br/>Hold Window"]
-    CHK -- "On Time" --> PLAY["Feed Audio DAC<br/>32-Bit / 16-Bit"]
 
-    style WAKE fill:#F3E8FF,stroke:#7E22CE,stroke-width:2px,color:#0F172A
-    style CONN fill:#E0E7FF,stroke:#4338CA,stroke-width:2px,color:#0F172A
-    style MUTE_A fill:#F1F5F9,stroke:#64748B,stroke-width:2px,color:#0F172A
-    style SYNC fill:#E0F2FE,stroke:#0284C7,stroke-width:2px,color:#0F172A
-    style CHK fill:#FEF3C7,stroke:#D97706,stroke-width:2px,color:#0F172A
-    style DROP fill:#FEE2E2,stroke:#DC2626,stroke-width:2px,color:#0F172A
-    style MUTE_B fill:#FFEDD5,stroke:#EA580C,stroke-width:2px,color:#0F172A
-    style PLAY fill:#DCFCE7,stroke:#16A34A,stroke-width:2px,color:#0F172A
+    style WAKE fill:#6B21A8,stroke:#C084FC,stroke-width:2px,color:#FFFFFF
+    style CONN fill:#3730A3,stroke:#818CF8,stroke-width:2px,color:#FFFFFF
+    style MUTE_A fill:#334155,stroke:#94A3B8,stroke-width:2px,color:#FFFFFF
+    style SYNC fill:#0E7490,stroke:#22D3EE,stroke-width:2px,color:#FFFFFF
+    style CHK fill:#B45309,stroke:#FBBF24,stroke-width:2px,color:#FFFFFF
+    style PLAY fill:#059669,stroke:#34D399,stroke-width:2px,color:#FFFFFF
+    style DROP fill:#BE123C,stroke:#FB7185,stroke-width:2px,color:#FFFFFF
+    style MUTE_B fill:#C2410C,stroke:#FB923C,stroke-width:2px,color:#FFFFFF
 ```
 
 </details>
