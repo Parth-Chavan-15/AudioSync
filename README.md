@@ -67,8 +67,8 @@ flowchart LR
     HUB -.-> ENGINE
     ENGINE -.-> NODE
 
-    style HUB fill:rgba(59,130,246,0.12),stroke:#3B82F6,stroke-width:2px
-    style NODE fill:rgba(16,185,129,0.12),stroke:#10B981,stroke-width:2px
+    style HUB fill:#3B82F6,fill-opacity:0.12,stroke:#3B82F6,stroke-width:2px
+    style NODE fill:#10B981,fill-opacity:0.12,stroke:#10B981,stroke-width:2px
     style ENGINE fill:#92400E,stroke:#D97706,stroke-width:2px,color:#FFFFFF
 
     style CAP fill:#1E40AF,stroke:#60A5FA,stroke-width:2px,color:#FFFFFF
@@ -108,8 +108,8 @@ flowchart LR
 
     CONS -- "Unicast UDP<br/>~1 KB on :8081" --> NET
 
-    style HUB_PIPE fill:rgba(244,63,94,0.12),stroke:#F43F5E,stroke-width:2px
-    style NODE_PIPE fill:rgba(20,184,166,0.12),stroke:#14B8A6,stroke-width:2px
+    style HUB_PIPE fill:#F43F5E,fill-opacity:0.12,stroke:#F43F5E,stroke-width:2px
+    style NODE_PIPE fill:#14B8A6,fill-opacity:0.12,stroke:#14B8A6,stroke-width:2px
 
     style SRC fill:#B45309,stroke:#FBBF24,stroke-width:2px,color:#FFFFFF
     style PROD fill:#BE123C,stroke:#FB7185,stroke-width:2px,color:#FFFFFF
@@ -159,7 +159,7 @@ sequenceDiagram
 <summary><strong>3. Hub Audio Capture & Self-Healing Recovery Lifecycle</strong></summary>
 
 ```mermaid
-flowchart LR
+flowchart TD
     START(["Start Broadcast"]) --> OUTER["Open Playback Device<br/>Verify 32-Bit Float"]
     OUTER -- "Unavailable" --> WAIT["Sleep 500 ms<br/>Retry Device"] --> OUTER
     OUTER -- "Ready" --> INNER["Event Capture Loop<br/>100 ms Timeout"]
@@ -186,14 +186,14 @@ flowchart LR
 <summary><strong>4. Mobile Real-Time Playback Decision Tree</strong></summary>
 
 ```mermaid
-flowchart LR
+flowchart TD
     WAKE(["Audio Callback"]) --> CONN{"Connected?"}
-    CONN -- "Yes" --> SYNC["Read Sync Clock<br/>& Ready Queue"]
     CONN -- "No" --> MUTE_A["Output Silence<br/>Idle Mode"]
+    CONN -- "Yes" --> SYNC["Read Sync Clock<br/>& Ready Queue"]
 
     SYNC --> CHK{"Packet<br/>Timing?"}
-    CHK -- "On Time" --> PLAY["Feed Audio DAC<br/>32-Bit / 16-Bit"]
     CHK -- "Over 40 ms Late" --> DROP["Discard Packet<br/>Avoid Lag"] --> CHK
+    CHK -- "On Time" --> PLAY["Feed Audio DAC<br/>32-Bit / 16-Bit"]
     CHK -- "Over 10 ms Early" --> MUTE_B["Output Silence<br/>Hold Window"]
 
     style WAKE fill:#6B21A8,stroke:#C084FC,stroke-width:2px,color:#FFFFFF
@@ -201,8 +201,8 @@ flowchart LR
     style MUTE_A fill:#334155,stroke:#94A3B8,stroke-width:2px,color:#FFFFFF
     style SYNC fill:#0E7490,stroke:#22D3EE,stroke-width:2px,color:#FFFFFF
     style CHK fill:#B45309,stroke:#FBBF24,stroke-width:2px,color:#FFFFFF
-    style PLAY fill:#059669,stroke:#34D399,stroke-width:2px,color:#FFFFFF
     style DROP fill:#BE123C,stroke:#FB7185,stroke-width:2px,color:#FFFFFF
+    style PLAY fill:#059669,stroke:#34D399,stroke-width:2px,color:#FFFFFF
     style MUTE_B fill:#C2410C,stroke:#FB923C,stroke-width:2px,color:#FFFFFF
 ```
 
