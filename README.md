@@ -89,9 +89,9 @@ Click any section below to expand its detailed system flow.
 <summary><strong>1. End-to-End Audio Streaming Pipeline (Hub → Mobile Speakers)</strong></summary>
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph HUB_PIPE["Hub Processing Stages"]
-        direction TB
+        direction LR
         SRC["🎵 Desktop Audio<br/>Windows Mix"]
         PROD["Capture Thread<br/>Event Loopback"]
         CONS["Pacing Thread<br/>128-Frame Packets"]
@@ -99,14 +99,16 @@ flowchart LR
     end
 
     subgraph NODE_PIPE["Mobile Processing Stages"]
-        direction TB
+        direction LR
         NET["UDP Listener<br/>Port :8081"]
         MGR["Buffer Manager<br/>Time-Ordered Queue"]
-        DAC["🔊 Output Callback<br/>Monotonic Clock"]
+        DAC["Output Callback<br/>Monotonic Clock"]
         NET --> MGR --> DAC
     end
 
-    CONS -- "Unicast UDP<br/>~1 KB on :8081" --> NET
+    SPK(["🔊 Synchronized Mobile Speakers"])
+
+    HUB_PIPE -- "Unicast UDP (~1 KB on :8081)" --> NODE_PIPE --> SPK
 
     style HUB_PIPE fill:#F43F5E,fill-opacity:0.12,stroke:#F43F5E,stroke-width:2px
     style NODE_PIPE fill:#14B8A6,fill-opacity:0.12,stroke:#14B8A6,stroke-width:2px
@@ -117,6 +119,7 @@ flowchart LR
     style NET fill:#4338CA,stroke:#818CF8,stroke-width:2px,color:#FFFFFF
     style MGR fill:#0E7490,stroke:#22D3EE,stroke-width:2px,color:#FFFFFF
     style DAC fill:#047857,stroke:#34D399,stroke-width:2px,color:#FFFFFF
+    style SPK fill:#166534,stroke:#4ADE80,stroke-width:2px,color:#FFFFFF
 ```
 
 </details>
@@ -167,8 +170,11 @@ flowchart TD
     INNER -- "Timeout / Swap" --> RESET["Reset Stream<br/>Pause 200 ms"] --> OUTER
     INNER -- "Audio Ready" --> SIL{"System<br/>Silent?"}
 
-    SIL -- "No" --> PCM["Forward Samples<br/>Send to Pacer"] --> INNER
-    SIL -- "Yes" --> ZERO["Send Zero Buffer<br/>Keep Timeline"] --> INNER
+    SIL -- "No" --> PCM["Forward Samples<br/>Live Audio"]
+    SIL -- "Yes" --> ZERO["Send Zero Buffer<br/>Keep Timeline"]
+
+    PCM --> NEXT(["Send to Pacer & Loop"])
+    ZERO --> NEXT
 
     style START fill:#1E40AF,stroke:#60A5FA,stroke-width:2px,color:#FFFFFF
     style OUTER fill:#0369A1,stroke:#38BDF8,stroke-width:2px,color:#FFFFFF
@@ -178,6 +184,7 @@ flowchart TD
     style SIL fill:#5B21B6,stroke:#A78BFA,stroke-width:2px,color:#FFFFFF
     style PCM fill:#166534,stroke:#4ADE80,stroke-width:2px,color:#FFFFFF
     style ZERO fill:#334155,stroke:#94A3B8,stroke-width:2px,color:#FFFFFF
+    style NEXT fill:#1D4ED8,stroke:#60A5FA,stroke-width:2px,color:#FFFFFF
 ```
 
 </details>
@@ -188,13 +195,13 @@ flowchart TD
 ```mermaid
 flowchart TD
     WAKE(["Audio Callback"]) --> CONN{"Connected?"}
-    CONN -- "No" --> MUTE_A["Output Silence<br/>Idle Mode"]
+    CONN -- "No" --> MUTE_A["Output Silence<br/>Idle Mode"] --> DONE(["Return Buffer to DAC"])
     CONN -- "Yes" --> SYNC["Read Sync Clock<br/>& Ready Queue"]
 
     SYNC --> CHK{"Packet<br/>Timing?"}
     CHK -- "Over 40 ms Late" --> DROP["Discard Packet<br/>Avoid Lag"] --> CHK
-    CHK -- "On Time" --> PLAY["Feed Audio DAC<br/>32-Bit / 16-Bit"]
-    CHK -- "Over 10 ms Early" --> MUTE_B["Output Silence<br/>Hold Window"]
+    CHK -- "On Time" --> PLAY["Feed Audio Samples<br/>32-Bit / 16-Bit"] --> DONE
+    CHK -- "Over 10 ms Early" --> MUTE_B["Output Silence<br/>Hold Window"] --> DONE
 
     style WAKE fill:#6B21A8,stroke:#C084FC,stroke-width:2px,color:#FFFFFF
     style CONN fill:#3730A3,stroke:#818CF8,stroke-width:2px,color:#FFFFFF
@@ -204,6 +211,7 @@ flowchart TD
     style DROP fill:#BE123C,stroke:#FB7185,stroke-width:2px,color:#FFFFFF
     style PLAY fill:#059669,stroke:#34D399,stroke-width:2px,color:#FFFFFF
     style MUTE_B fill:#C2410C,stroke:#FB923C,stroke-width:2px,color:#FFFFFF
+    style DONE fill:#1E293B,stroke:#64748B,stroke-width:2px,color:#FFFFFF
 ```
 
 </details>
