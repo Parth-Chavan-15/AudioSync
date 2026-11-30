@@ -131,19 +131,19 @@ sequenceDiagram
     participant UI as 📊 Dashboards
 
     rect rgba(59, 130, 246, 0.12)
-        Note over M,UI: Phase 1 — LAN Discovery (50 Pings @ 20 ms)
-        M->>H: Broadcast Sync Pings
+        Note over M,UI: Phase 1 — Discovery → Unicast Calibration (45 Pings @ 12 ms)
+        M->>H: Broadcast Ping → Discover Hub IP
         H->>UI: Show Node IP Active
-        H-->>M: Unicast Pongs (t2, t3)
-        M->>UI: ≥ 10 Replies → "LOCKED TO HUB"
+        H-->>M: Unicast Pongs (switch remaining pings to unicast)
+        M->>UI: ≥ 8 Replies (Best 30% RTT) → "LOCKED TO HUB"
     end
 
     rect rgba(16, 185, 129, 0.12)
-        Note over M,UI: Phase 2 — Unicast Drift Sync (Every 500 ms)
+        Note over M,UI: Phase 2 — Unicast Drift Sync (Every 350 ms)
         loop While Connected
             M->>H: Unicast Ping → Hub IP
-            H-->>M: Unicast Pong (reject RTT ≥ 150 ms)
-            M->>UI: 60-Pt OLS Fit → "ACTIVE SYNC"
+            H-->>M: Unicast Pong (reject Wi-Fi RTT spikes)
+            M->>UI: 80-Pt Lowest-50% OLS → "ACTIVE SYNC"
         end
     end
 ```
@@ -174,7 +174,7 @@ flowchart LR
     end
 
     SETUP -- "Stream Ready" --> CAPTURE
-    CAPTURE -- "Timeout / Swap<br/>200 ms Reset" --> SETUP
+    CAPTURE -- "Device Error / Swap<br/>200 ms Reset" --> SETUP
 
     style SETUP fill:#3B82F6,fill-opacity:0.12,stroke:#3B82F6,stroke-width:2px
     style CAPTURE fill:#10B981,fill-opacity:0.12,stroke:#10B981,stroke-width:2px
@@ -203,15 +203,15 @@ flowchart LR
         CONN -- "No" --> MUTE_A
     end
 
-    subgraph PLAYBACK["🎚️ Timed Playback Window"]
+    subgraph PLAYBACK["🎚️ Speaker-Synced Resampler"]
         direction TB
-        CHK["Compare Master Clock<br/>vs Target Play Time"]
-        DROP["Discard Packet<br/>Over 40 ms Late"]
-        MUTE_B["Hold Silence<br/>Over 10 ms Early"]
-        PLAY["🔊 Feed Audio DAC<br/>32-Bit / 16-Bit"]
-        CHK -- "Late" --> DROP
-        CHK -- "Early" --> MUTE_B
-        CHK -- "On Time" --> PLAY
+        CHK["Compare Speaker Clock<br/>(+ HW DAC Latency)"]
+        DROP["Fade & Re-Lock<br/>Offset Over 35 ms"]
+        MUTE_B["Inline Gap Silence<br/>Preserve Timeline"]
+        PLAY["🔊 Resample & Feed DAC<br/>±120 µs Phase Lock"]
+        CHK -- "Large Offset" --> DROP
+        CHK -- "Drop Gap" --> MUTE_B
+        CHK -- "Locked" --> PLAY
     end
 
     GATE -- "Yes · Drain<br/>Ready Queue" --> PLAYBACK
@@ -243,7 +243,7 @@ $$\text{RTT} = (t_4 - t_1) - (t_3 - t_2)$$
 
 $$\text{Offset} = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
 
-During ongoing playback, the mobile node maintains a **60-sample rolling window** (~30 seconds of history), rejects Wi-Fi latency spikes ($\text{RTT} \ge 150\text{ ms}$), and solves an **Ordinary Least Squares** linear fit:
+During ongoing playback, the mobile node maintains an **80-sample rolling window** (~28 seconds of unicast history), rejects Wi-Fi latency spikes dynamically against the rolling minimum RTT, and solves an **Ordinary Least Squares** linear fit over the **lowest-RTT 50%** of samples:
 
 $$\text{Master Time} = \text{Local Time} + \theta + (\alpha - 1) \cdot (\text{Local Time} - t_0)$$
 
@@ -267,9 +267,9 @@ Every audio datagram is sized carefully for wireless reliability:
 <details>
 <summary><strong>📱 Mobile Audio Driver & Network Efficiency</strong></summary>
 
-- **Native Android Audio Runtime:** Tauri initializes the Android application context on launch, while the Android activity pre-loads `libc++_shared` alongside NDK linkage guards so low-latency `AAudio` / `Oboe` streams start reliably.
-- **Broadcast-Once Discovery, Unicast Keepalive:** The phone only broadcasts on `255.255.255.255` during initial Hub discovery; once the Hub responds, all 500 ms sync pings switch strictly to **unicast** to avoid flooding the Wi-Fi network.
-- **Hardware Format Flexibility:** Automatically adapts to either **32-bit float** or **16-bit integer** hardware output streams depending on the Android device's audio driver.
+- **Low-Latency Android Audio (`Oboe` FastMixer):** Opens Android `AAudio`/`Oboe` streams directly in `LowLatency` media mode and queries live hardware DAC presentation latency per callback so sound hits the speaker cone at the exact scheduled master microsecond regardless of device buffer depth.
+- **Broadcast-Once Discovery, Unicast Calibration:** Broadcasts on `255.255.255.255` only until the first Hub reply, then immediately switches both initial calibration and 350 ms ongoing pings to **unicast** to avoid router multicast buffering asymmetry.
+- **Hardware Format Flexibility:** Automatically adapts between **32-bit float** and **16-bit integer** hardware output streams while resampling from any Hub capture rate to the device's native DAC rate.
 
 </details>
 
@@ -283,9 +283,9 @@ AudioSync/                        # Unified Cargo workspace root
 │   ├── src/                      # Hub dashboard UI (broadcast controls & active node list)
 │   └── src-tauri/                # Windows loopback capture, pacing & UDP time server
 │
-├── audio_node_mobile/            # Android Mobile Node (Tauri 2 + React + cpal)
+├── audio_node_mobile/            # Android Mobile Node (Tauri 2 + React + Oboe)
 │   ├── src/                      # Mobile UI (connection toggle & live sync telemetry)
-│   └── src-tauri/                # Clock calibration, jitter buffer, Android audio & NDK setup
+│   └── src-tauri/                # Clock calibration, jitter buffer, PI resampler & Oboe output
 │
 └── sync_audio_engine/            # Shared wire-protocol crate & standalone test tools
     └── src/                      # Common packet definitions & local protocol test binaries
@@ -373,13 +373,13 @@ cargo run --package sync_audio_engine --bin client
 | :--- | :--- | :--- | :--- |
 | **User Interface** | React 19 · TypeScript · Vite 7 | React 19 · TypeScript · Vite 7 | — |
 | **App Shell** | Tauri 2 (Windows Desktop) | Tauri 2 (Android Mobile) | — |
-| **Audio Subsystem** | Windows WASAPI Loopback | Cross-Platform Audio (`cpal` · AAudio / Oboe) | Cross-Platform Audio (CLI) |
+| **Audio Subsystem** | Windows WASAPI Loopback | Native Low-Latency Audio (`Oboe` · AAudio / OpenSL ES) | Cross-Platform Audio (CLI) |
 | **Networking** | Async & Blocking UDP | Async & Blocking UDP | Async & Blocking UDP |
 | **Binary Encoding** | Binary Serialization (`bincode`) | Binary Serialization (`bincode`) | Binary Serialization (`bincode`) |
-| **Concurrency** | Bounded Channels & Atomics | Bounded Channels & Lock-Free Atomics | Mutex-Synchronized Buffer |
+| **Concurrency** | Bounded Channels & Atomics | Lock-Free Seqlock & Channels | Mutex-Synchronized Buffer |
 
 ---
 
 <div align="center">
-<sub>Built with 🦀 Rust · Tauri 2 · WASAPI · cpal · Tokio</sub>
+<sub>Built with 🦀 Rust · Tauri 2 · WASAPI · Oboe · Tokio</sub>
 </div>
