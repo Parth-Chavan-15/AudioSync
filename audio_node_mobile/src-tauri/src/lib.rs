@@ -331,18 +331,19 @@ impl PlayoutEngine {
                 return;
             }
 
-            // Tight PI phase-locked resampler (±1.2% max, ±120 µs quiet deadband)
-            self.filtered_err_us = self.filtered_err_us * 0.90 + error_us * 0.10;
-            if self.filtered_err_us.abs() > 120.0 {
+            // Smooth, heavily damped PI phase-locked resampler (±0.15% max, ±150 µs quiet deadband)
+            // Heavy EMA averages out ~2 ms AAudio MMAP DMA timestamp sawtooth cleanly.
+            self.filtered_err_us = self.filtered_err_us * 0.985 + error_us * 0.015;
+            if self.filtered_err_us.abs() > 150.0 {
                 self.err_integral =
-                    (self.err_integral + self.filtered_err_us * 0.01).clamp(-50_000.0, 50_000.0);
+                    (self.err_integral + self.filtered_err_us * 0.004).clamp(-15_000.0, 15_000.0);
             }
-            let p_term = if self.filtered_err_us.abs() <= 120.0 {
+            let p_term = if self.filtered_err_us.abs() <= 150.0 {
                 0.0
             } else {
-                self.filtered_err_us * 4e-6
+                self.filtered_err_us * 1.2e-6
             };
-            self.last_rate_adj = -(p_term + self.err_integral * 2e-7).clamp(-0.012, 0.012);
+            self.last_rate_adj = -(p_term + self.err_integral * 8e-8).clamp(-0.0015, 0.0015);
         }
 
         let rate_adj = self.last_rate_adj;
@@ -476,6 +477,12 @@ impl OboeCallbackState {
                 if self.hw_lat_ready {
                     Some(self.last_hw_latency_us)
                 } else if self.warmup_callbacks >= 30 {
+                    // Fallback for OpenSL ES / legacy Android streams lacking getTimestamp:
+                    // estimate from active stream buffer size + HAL mixer overhead.
+                    let rate = stream.get_sample_rate().max(8000) as f64;
+                    let buf_frames = stream.get_buffer_size_in_frames().max(256) as f64;
+                    self.last_hw_latency_us = ((buf_frames / rate) * 1_000_000.0 + 15_000.0)
+                        .clamp(12_000.0, 200_000.0);
                     self.hw_lat_ready = true;
                     Some(self.last_hw_latency_us)
                 } else {
@@ -597,7 +604,8 @@ fn run_oboe_stream<F>(
     F: AudioOutputCallback + Send,
 {
     let burst = stream.get_frames_per_burst().max(64);
-    let _ = stream.set_buffer_size_in_frames(burst * 2);
+    // 4x burst (~8 ms on FastMixer) avoids debug/scheduler xruns while preserving LowLatency.
+    let _ = stream.set_buffer_size_in_frames(burst * 4);
     eprintln!(
         "OBOE INIT ({}): api={:?} rate={}Hz burst={} buf={} mode={:?} sharing={:?}",
         label,
@@ -643,38 +651,63 @@ fn spawn_audio_thread(
             callback_count: 0,
         };
 
+        // Attempt 1: LowLatency F32
         let builder_f32 = AudioStreamBuilder::default()
             .set_output()
             .set_performance_mode(PerformanceMode::LowLatency)
             .set_sharing_mode(SharingMode::Shared)
             .set_usage(Usage::Media)
             .set_content_type(ContentType::Music)
+            .set_channel_conversion_allowed(true)
+            .set_format_conversion_allowed(true)
             .set_sample_rate_conversion_quality(SampleRateConversionQuality::Fastest)
             .set_stereo()
             .set_f32()
             .set_callback(OboeF32Callback(make_state(pkt_rx.clone())));
 
         if let Ok(mut stream) = builder_f32.open_stream() {
-            run_oboe_stream(&mut stream, &keepalive_flag, init_tx, "f32");
+            run_oboe_stream(&mut stream, &keepalive_flag, init_tx, "low-latency-f32");
             return;
         }
 
-        eprintln!("OBOE INIT: f32 open_stream failed; trying i16 fallback");
+        // Attempt 2: LowLatency I16 (universal PCM16 on devices without F32 FastTrack)
+        eprintln!("OBOE INIT: low-latency f32 failed; trying low-latency i16");
         let builder_i16 = AudioStreamBuilder::default()
             .set_output()
             .set_performance_mode(PerformanceMode::LowLatency)
             .set_sharing_mode(SharingMode::Shared)
             .set_usage(Usage::Media)
             .set_content_type(ContentType::Music)
+            .set_channel_conversion_allowed(true)
+            .set_format_conversion_allowed(true)
             .set_sample_rate_conversion_quality(SampleRateConversionQuality::Fastest)
+            .set_stereo()
+            .set_i16()
+            .set_callback(OboeI16Callback(make_state(pkt_rx.clone())));
+
+        if let Ok(mut stream) = builder_i16.open_stream() {
+            run_oboe_stream(&mut stream, &keepalive_flag, init_tx, "low-latency-i16");
+            return;
+        }
+
+        // Attempt 3: Standard PerformanceMode::None I16 (guaranteed OpenSL ES / legacy compatibility)
+        eprintln!("OBOE INIT: low-latency i16 failed; trying standard i16 fallback");
+        let builder_compat = AudioStreamBuilder::default()
+            .set_output()
+            .set_performance_mode(PerformanceMode::None)
+            .set_sharing_mode(SharingMode::Shared)
+            .set_usage(Usage::Media)
+            .set_content_type(ContentType::Music)
+            .set_channel_conversion_allowed(true)
+            .set_format_conversion_allowed(true)
             .set_stereo()
             .set_i16()
             .set_callback(OboeI16Callback(make_state(pkt_rx)));
 
-        match builder_i16.open_stream() {
-            Ok(mut stream) => run_oboe_stream(&mut stream, &keepalive_flag, init_tx, "i16"),
+        match builder_compat.open_stream() {
+            Ok(mut stream) => run_oboe_stream(&mut stream, &keepalive_flag, init_tx, "compat-i16"),
             Err(e) => {
-                eprintln!("OBOE INIT: i16 open_stream also failed: {:?}", e);
+                eprintln!("OBOE INIT: all open_stream attempts failed: {:?}", e);
                 let _ = init_tx.send(false);
             }
         }
@@ -794,6 +827,18 @@ fn spawn_audio_thread(
     });
 }
 
+/// Best-effort local Wi-Fi `/24` directed broadcast (`a.b.c.255:8080`) for Android devices and
+/// routers that filter limited global broadcast `255.255.255.255`.
+fn subnet_broadcast_addr() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    if let std::net::IpAddr::V4(ip) = sock.local_addr().ok()?.ip() {
+        let [a, b, c, _] = ip.octets();
+        return Some(format!("{a}.{b}.{c}.255:8080"));
+    }
+    None
+}
+
 #[command]
 async fn connect_to_hub(
     app_handle: AppHandle,
@@ -821,6 +866,7 @@ async fn connect_to_hub(
     sync_socket
         .set_broadcast(true)
         .map_err(|e| e.to_string())?;
+    let subnet_bcast = subnet_broadcast_addr();
 
     // Store (rtt_us, t1_local_us, offset_us) — only unicast replies kept once Hub IP is known!
     let mut initial_samples: Vec<(u64, f64, f64)> = Vec::with_capacity(45);
@@ -838,18 +884,19 @@ async fn connect_to_hub(
     );
 
     for i in 0..45 {
-        let dest = if unicast_target.is_empty() {
-            "255.255.255.255:8080"
-        } else {
-            &unicast_target
-        };
-
         let t1 = mono_clock.local_now_us();
         let ping = SyncPing {
             client_send_time: t1.round() as u64,
         };
         let bytes = bincode::serialize(&ping).unwrap();
-        let _ = sync_socket.send_to(&bytes, dest).await;
+        if unicast_target.is_empty() {
+            let _ = sync_socket.send_to(&bytes, "255.255.255.255:8080").await;
+            if let Some(ref bcast) = subnet_bcast {
+                let _ = sync_socket.send_to(&bytes, bcast).await;
+            }
+        } else {
+            let _ = sync_socket.send_to(&bytes, &unicast_target).await;
+        }
 
         let mut buf = [0u8; 1024];
         if let Ok(Ok((len, src))) =
@@ -1029,36 +1076,51 @@ async fn connect_to_hub(
                             let clean = &sorted[..half];
 
                             let n = clean.len() as f64;
+                            let mut x_min = f64::MAX;
+                            let mut x_max = f64::MIN;
+                            for &(_, x, _) in clean {
+                                x_min = x_min.min(x);
+                                x_max = x_max.max(x);
+                            }
+                            let x_span = x_max - x_min;
                             let mean_x = clean.iter().map(|p| p.1).sum::<f64>() / n;
                             let mean_y = clean.iter().map(|p| p.2).sum::<f64>() / n;
 
-                            let mut sum_xx = 0.0_f64;
-                            let mut sum_xy = 0.0_f64;
-                            for &(_, x, y) in clean {
-                                let cx = x - mean_x;
-                                let cy = y - mean_y;
-                                sum_xx += cx * cx;
-                                sum_xy += cx * cy;
-                            }
+                            // Hold unit skew until rolling window spans >= 25s so short-term Wi-Fi jitter
+                            // cannot create steep OLS slope leverage that throws off `theta`.
+                            let m = if clean.len() >= 20 && x_span >= 25_000_000.0 {
+                                let mut sum_xx = 0.0_f64;
+                                let mut sum_xy = 0.0_f64;
+                                for &(_, x, y) in clean {
+                                    let cx = x - mean_x;
+                                    let cy = y - mean_y;
+                                    sum_xx += cx * cx;
+                                    sum_xy += cx * cy;
+                                }
+                                if sum_xx > 1e-3 {
+                                    (sum_xy / sum_xx).clamp(-0.0003, 0.0003)
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                0.0
+                            };
 
-                            if sum_xx > 1e-3 {
-                                let m = (sum_xy / sum_xx).clamp(-0.0005, 0.0005);
-                                let new_alpha = 1.0 + m;
-                                let target_theta = mean_y - m * mean_x;
-                                smoothed_theta += (target_theta - smoothed_theta) * 0.25;
+                            let new_alpha = 1.0 + m;
+                            let target_theta = mean_y - m * mean_x;
+                            smoothed_theta += (target_theta - smoothed_theta) * 0.08;
 
-                                clock_state.set(new_alpha, smoothed_theta);
+                            clock_state.set(new_alpha, smoothed_theta);
 
-                                let _ = app_handle_bg.emit(
-                                    "sync-update",
-                                    SyncTelemetry {
-                                        status: "ACTIVE SYNC".to_string(),
-                                        alpha: new_alpha,
-                                        theta: smoothed_theta,
-                                        latency: latency_ms,
-                                    },
-                                );
-                            }
+                            let _ = app_handle_bg.emit(
+                                "sync-update",
+                                SyncTelemetry {
+                                    status: "ACTIVE SYNC".to_string(),
+                                    alpha: new_alpha,
+                                    theta: smoothed_theta,
+                                    latency: latency_ms,
+                                },
+                            );
                         }
                     }
                 }
