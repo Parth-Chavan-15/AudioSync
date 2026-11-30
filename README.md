@@ -208,7 +208,7 @@ flowchart LR
         CHK["Compare Speaker Clock<br/>(+ HW DAC Latency)"]
         DROP["Fade & Re-Lock<br/>Offset Over 35 ms"]
         MUTE_B["Inline Gap Silence<br/>Preserve Timeline"]
-        PLAY["🔊 Resample & Feed DAC<br/>±120 µs Phase Lock"]
+        PLAY["🔊 Resample & Feed DAC<br/>±150 µs Phase Lock"]
         CHK -- "Large Offset" --> DROP
         CHK -- "Drop Gap" --> MUTE_B
         CHK -- "Locked" --> PLAY
@@ -247,9 +247,9 @@ During ongoing playback, the mobile node maintains an **80-sample rolling window
 
 $$\text{Master Time} = \text{Local Time} + \theta + (\alpha - 1) \cdot (\text{Local Time} - t_0)$$
 
-- **Clock Skew ($\alpha$):** Compensates for crystal oscillator speed differences between PC and phone hardware ($\approx 1.0000000$).
-- **Base Offset ($\theta$):** Aligns the microsecond baseline between both devices.
-- **Lock-Free Updates:** Computed calibration parameters are published atomically so the real-time audio callback never stalls waiting on a mutex.
+- **Clock Skew ($\alpha$):** Compensates for crystal oscillator speed differences between PC and phone hardware (held at $1.0$ until the clean window spans $\ge 25\text{ s}$ and $\ge 20$ samples to prevent early slope spikes, then clamped to $\pm 300\text{ ppm}$).
+- **Base Offset ($\theta$):** Damped microsecond baseline alignment between both devices (`0.08` smoothing factor).
+- **Lock-Free Updates:** Computed calibration parameters are published atomically via seqlock so the real-time audio callback never stalls waiting on a mutex.
 
 </details>
 
@@ -265,11 +265,11 @@ Every audio datagram is sized carefully for wireless reliability:
 </details>
 
 <details>
-<summary><strong>📱 Mobile Audio Driver & Network Efficiency</strong></summary>
+<summary><strong>📱 Mobile Audio Driver, PLL Smoothing & Universal Compatibility</strong></summary>
 
-- **Low-Latency Android Audio (`Oboe` FastMixer):** Opens Android `AAudio`/`Oboe` streams directly in `LowLatency` media mode and queries live hardware DAC presentation latency per callback so sound hits the speaker cone at the exact scheduled master microsecond regardless of device buffer depth.
-- **Broadcast-Once Discovery, Unicast Calibration:** Broadcasts on `255.255.255.255` only until the first Hub reply, then immediately switches both initial calibration and 350 ms ongoing pings to **unicast** to avoid router multicast buffering asymmetry.
-- **Hardware Format Flexibility:** Automatically adapts between **32-bit float** and **16-bit integer** hardware output streams while resampling from any Hub capture rate to the device's native DAC rate.
+- **3-Tier Low-Latency Oboe Pipeline (`AAudio` / `OpenSL ES`):** Opens streams via `low-latency-f32` → `low-latency-i16` → `compat-i16` (`PerformanceMode::None`) with automatic channel/format conversion and a `4× burst` buffer, supporting devices from Android 7.0 (API 24) up to Android 16 across `arm64-v8a`, `armeabi-v7a`, `x86`, and `x86_64`.
+- **DMA-Jitter-Damped PI Resampler:** Queries live hardware DAC presentation latency per callback (with a buffer-size HAL estimate fallback on OpenSL ES), smooths AAudio MMAP DMA sawtooth noise (`0.985 / 0.015` EMA), and applies a clamped `±1,500 ppm` PI rate controller with a `±150 µs` deadband.
+- **Dual Broadcast Discovery & Unicast Calibration:** Probes both `255.255.255.255:8080` and the local `/24` subnet broadcast (`a.b.c.255:8080`) for OEMs/routers that drop limited broadcast, switches immediately to unicast on first reply, and includes `WAKE_LOCK` permission for screen-off stability.
 
 </details>
 
@@ -305,11 +305,11 @@ AudioSync/                        # Unified Cargo workspace root
 | **Java JDK 17+** | — | ✅ |
 | **Android SDK (API 35) & NDK** (`ANDROID_HOME`, `NDK_HOME`) | — | ✅ |
 | **Android Device** (API 24+, USB Debugging enabled) | — | ✅ |
-| **Android Rust Target** (`aarch64-linux-android` for ARM64 phones) | — | ✅ |
+| **Android Rust Targets** (all 4 ABIs for universal APK, or `aarch64-linux-android` for ARM64-only) | — | ✅ |
 
 ```bash
-# Add the ARM64 Android target before running the mobile app
-rustup target add aarch64-linux-android
+# Add Android targets before building the universal mobile APK
+rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
 ```
 
 ### 1️⃣ Launch the Windows Hub
@@ -326,25 +326,27 @@ npm run tauri dev
 
 > [!TIP]
 > Ensure both PC and Android phone are on the **same Wi-Fi network** (with router AP/client isolation disabled), and allow Windows Firewall access on **Private networks** for UDP ports `8080` and `8081`.
+> Also note that WASAPI loopback taps Windows' live speaker mix at capture time while mobile nodes play `+250 ms` ahead to absorb Wi-Fi jitter — turn PC speakers down physically (hardware knob / dummy jack, **not** Windows software mute, which stops loopback) when syncing multiple phones as one speaker system.
 
 ### 2️⃣ Install & Launch the Android Node
 
-Connect your Android phone over USB (with **USB Debugging** enabled and authorized) on the same Wi-Fi network. If `ANDROID_HOME` / `NDK_HOME` aren't set globally on Windows, export them in PowerShell first:
+Connect any Android phone (API 24+, **USB Debugging** enabled and authorized) on the same Wi-Fi network. If `ANDROID_HOME` / `NDK_HOME` aren't set globally on Windows, export them in PowerShell first:
 
 ```powershell
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
-$env:NDK_HOME = "$env:ANDROID_HOME\ndk\<your-ndk-version>"
+$env:NDK_HOME = "$env:ANDROID_HOME\ndk\<your-ndk-version>" # e.g. 27.0.12077973
 $env:PATH = "$env:ANDROID_HOME\platform-tools;$env:PATH"
 
 cd audio_node_mobile
 npm install
-npm run tauri android build -- --apk --debug --target aarch64
+# Universal multi-ABI APK (arm64-v8a, armeabi-v7a, x86, x86_64) — runs on any Android device:
+npm run tauri android build -- --apk --debug
 adb install -r "src-tauri\gen\android\app\build\outputs\apk\universal\debug\app-universal-debug.apk"
 adb shell am start -n com.parth.audionode/.MainActivity
 ```
 
 > [!NOTE]
-> Building the standalone debug APK bundles the UI inside the APK so the phone runs untethered over Wi-Fi and avoids any `localhost:1420` Vite port collision while `audio_hub` is running in dev mode. (You can also use `npm run tauri android dev` when running mobile dev without the Hub dev server on the same port, or `npm run tauri android build` with all four Android Rust targets for a universal release APK.)
+> Building the standalone debug APK bundles the UI inside the APK so the phone runs untethered over Wi-Fi and avoids any `localhost:1420` Vite port collision while `audio_hub` is running in dev mode. For faster single-phone builds during personal iteration, pass `--target aarch64`.
 
 1. Tap **`CONNECT & SYNC`** in the **Audio Node** app.
 2. Initial calibration runs for ~1 second (`Calibrating Initial Sync`), locks onto your PC (`LOCKED TO HUB: <IP>`), and transitions to **`ACTIVE SYNC`**.
