@@ -267,7 +267,7 @@ Every audio datagram is sized carefully for wireless reliability:
 <details>
 <summary><strong>📱 Mobile Audio Driver & Network Efficiency</strong></summary>
 
-- **Native Android Context Initialization:** On startup, the mobile backend attaches to the Android runtime and initializes the application context required for low-latency native audio streams (`AAudio` / `Oboe`), plus NDK linkage safeguards for Android builds.
+- **Native Android Audio Runtime:** Tauri initializes the Android application context on launch, while the Android activity pre-loads `libc++_shared` alongside NDK linkage guards so low-latency `AAudio` / `Oboe` streams start reliably.
 - **Broadcast-Once Discovery, Unicast Keepalive:** The phone only broadcasts on `255.255.255.255` during initial Hub discovery; once the Hub responds, all 500 ms sync pings switch strictly to **unicast** to avoid flooding the Wi-Fi network.
 - **Hardware Format Flexibility:** Automatically adapts to either **32-bit float** or **16-bit integer** hardware output streams depending on the Android device's audio driver.
 
@@ -285,7 +285,7 @@ AudioSync/                        # Unified Cargo workspace root
 │
 ├── audio_node_mobile/            # Android Mobile Node (Tauri 2 + React + cpal)
 │   ├── src/                      # Mobile UI (connection toggle & live sync telemetry)
-│   └── src-tauri/                # Clock calibration, jitter buffer, Android audio & JNI bridge
+│   └── src-tauri/                # Clock calibration, jitter buffer, Android audio & NDK setup
 │
 └── sync_audio_engine/            # Shared wire-protocol crate & standalone test tools
     └── src/                      # Common packet definitions & local protocol test binaries
@@ -327,23 +327,28 @@ npm run tauri dev
 > [!TIP]
 > Ensure both PC and Android phone are on the **same Wi-Fi network** (with router AP/client isolation disabled), and allow Windows Firewall access on **Private networks** for UDP ports `8080` and `8081`.
 
-### 2️⃣ Launch the Android Node
+### 2️⃣ Install & Launch the Android Node
 
-Connect your Android phone over USB (with **USB Debugging** enabled) on the same Wi-Fi network:
+Connect your Android phone over USB (with **USB Debugging** enabled and authorized) on the same Wi-Fi network. If `ANDROID_HOME` / `NDK_HOME` aren't set globally on Windows, export them in PowerShell first:
 
-```bash
+```powershell
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+$env:NDK_HOME = "$env:ANDROID_HOME\ndk\<your-ndk-version>"
+$env:PATH = "$env:ANDROID_HOME\platform-tools;$env:PATH"
+
 cd audio_node_mobile
 npm install
-npm run tauri android dev
+npm run tauri android build -- --apk --debug --target aarch64
+adb install -r "src-tauri\gen\android\app\build\outputs\apk\universal\debug\app-universal-debug.apk"
+adb shell am start -n com.parth.audionode/.MainActivity
 ```
 
-1. Wait for the Android app to build, install, and launch on your phone.
-2. Tap **`CONNECT & SYNC`** in the **Audio Node** app.
-3. Initial calibration runs for ~1 second (`Calibrating Initial Sync`), locks onto your PC (`LOCKED TO HUB: <IP>`), and transitions to **`ACTIVE SYNC`**.
-4. Your phone begins playing audio in sync, and its IP appears as **`● SYNCED`** on the Hub dashboard.
-
 > [!NOTE]
-> Building a universal release APK (`npm run tauri android build`) requires all four Android Rust targets (`aarch64-linux-android`, `armv7-linux-androideabi`, `i686-linux-android`, `x86_64-linux-android`), or pass `-- --target aarch64` for ARM64 only.
+> Building the standalone debug APK bundles the UI inside the APK so the phone runs untethered over Wi-Fi and avoids any `localhost:1420` Vite port collision while `audio_hub` is running in dev mode. (You can also use `npm run tauri android dev` when running mobile dev without the Hub dev server on the same port, or `npm run tauri android build` with all four Android Rust targets for a universal release APK.)
+
+1. Tap **`CONNECT & SYNC`** in the **Audio Node** app.
+2. Initial calibration runs for ~1 second (`Calibrating Initial Sync`), locks onto your PC (`LOCKED TO HUB: <IP>`), and transitions to **`ACTIVE SYNC`**.
+3. Your phone begins playing audio in sync, and its IP appears as **`● SYNCED`** on the Hub dashboard.
 
 <details>
 <summary><strong>🧪 Optional: Standalone Local Protocol Test (For Developers)</strong></summary>
@@ -368,7 +373,7 @@ cargo run --package sync_audio_engine --bin client
 | :--- | :--- | :--- | :--- |
 | **User Interface** | React 19 · TypeScript · Vite 7 | React 19 · TypeScript · Vite 7 | — |
 | **App Shell** | Tauri 2 (Windows Desktop) | Tauri 2 (Android Mobile) | — |
-| **Audio Subsystem** | Windows WASAPI Loopback | Cross-Platform Audio (`cpal` + Android JNI) | Cross-Platform Audio (CLI) |
+| **Audio Subsystem** | Windows WASAPI Loopback | Cross-Platform Audio (`cpal` · AAudio / Oboe) | Cross-Platform Audio (CLI) |
 | **Networking** | Async & Blocking UDP | Async & Blocking UDP | Async & Blocking UDP |
 | **Binary Encoding** | Binary Serialization (`bincode`) | Binary Serialization (`bincode`) | Binary Serialization (`bincode`) |
 | **Concurrency** | Bounded Channels & Atomics | Bounded Channels & Lock-Free Atomics | Mutex-Synchronized Buffer |

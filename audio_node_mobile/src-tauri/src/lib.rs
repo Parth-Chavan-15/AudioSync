@@ -774,66 +774,7 @@ pub extern "C" fn __gxx_personality_v0() -> i32 {
     0
 }
 
-// --- ANDROID CONTEXT INIT FOR CPAL ---
-
-#[cfg(target_os = "android")]
-#[no_mangle]
-pub unsafe extern "C" fn JNI_OnLoad(
-    vm: *mut jni::sys::JavaVM,
-    _reserved: *mut std::ffi::c_void,
-) -> jni::sys::jint {
-    let vm = match jni::JavaVM::from_raw(vm) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("JNI_OnLoad: from_raw failed: {e}");
-            return jni::sys::JNI_ERR;
-        }
-    };
-
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!(
-                "JNI_OnLoad: attach_current_thread failed: {e}"
-            );
-            return jni::sys::JNI_ERR;
-        }
-    };
-
-    let activity_thread = match env.call_static_method(
-        "android/app/ActivityThread",
-        "currentActivityThread",
-        "()Landroid/app/ActivityThread;",
-        &[],
-    ) {
-        Ok(v) => v.l().unwrap(),
-        Err(e) => {
-            eprintln!(
-                "JNI_OnLoad: currentActivityThread failed: {e}"
-            );
-            return jni::sys::JNI_ERR;
-        }
-    };
-
-    let context = match env.call_method(
-        &activity_thread,
-        "getApplication",
-        "()Landroid/app/Application;",
-        &[],
-    ) {
-        Ok(v) => v.l().unwrap(),
-        Err(e) => {
-            eprintln!("JNI_OnLoad: getApplication failed: {e}");
-            return jni::sys::JNI_ERR;
-        }
-    };
-
-    ndk_context::initialize_android_context(
-        vm.get_java_vm_pointer() as *mut std::ffi::c_void,
-        context.as_raw() as *mut std::ffi::c_void,
-    );
-
-    eprintln!("JNI_OnLoad: ndk-context initialized for cpal.");
-
-    jni::sys::JNI_VERSION_1_6
-}
+// NOTE: `ndk_context::initialize_android_context` is already called by `tao`
+// (via `Rust.onCreate`) using a GlobalRef before `run()` starts. Calling it
+// again inside `JNI_OnLoad` causes `ndk_context`'s `assert!(previous.is_none())`
+// to panic and abort (`SIGABRT`) on app launch.
