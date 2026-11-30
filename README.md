@@ -29,10 +29,10 @@ Unlike simple audio-streaming tools or Bluetooth, every mobile receiver continuo
 | Capability | How AudioSync Delivers It |
 | :--- | :--- |
 | **System-Wide Audio Capture** | Captures all desktop playback cleanly using Windows shared-mode loopback |
-| **Crack-Free Wi-Fi Framing** | Splits audio into compact **128-frame packets** (~1,048 bytes) beneath the 1,472-byte UDP MTU limit |
-| **Continuous Drift Correction** | Tracks both clock offset and clock rate skew every **500 ms** over a rolling 60-sample window |
-| **Lock-Free Audio Playback** | Real-time playback reads monotonic timers and atomic clock state with zero lock contention |
-| **Self-Healing Capture Engine** | Automatically recovers from device switches, track changes, and temporary playback pauses |
+| **Crack-Free Wi-Fi Framing** | Splits audio into compact **160-frame packets** (~1,310 bytes) beneath the 1,472-byte UDP MTU limit |
+| **Sample-Accurate Phase Sync** | Adaptive linear resampler locks playback within **±0.15 ms** across varying hardware clock rates |
+| **Lock-Free Audio Playback** | Real-time playback reads a unified monotonic clock via lock-free seqlock with zero mutexes |
+| **Self-Healing Capture Engine** | Keeps capture smooth across silent pauses and automatically recovers from device switches |
 | **Unified Wire Protocol** | Desktop hub, mobile receiver, and engine tools share one strongly typed binary wire format |
 
 ---
@@ -45,8 +45,8 @@ AudioSync splits responsibilities cleanly into three modules: a **Windows Hub** 
 flowchart LR
     subgraph HUB["🖥️ Windows Audio Hub"]
         direction TB
-        CAP["Audio Loopback<br/>32-Bit Capture"]
-        SEND["Pacer & Sender<br/>128 Frames · :8081"]
+        CAP["Audio Loopback<br/>32-Bit → Stereo"]
+        SEND["Pacer & Sender<br/>160 Frames · +250 ms"]
         TSRV["Time Server<br/>UDP Port :8080"]
         CAP --> SEND
     end
@@ -94,7 +94,7 @@ flowchart LR
         direction TB
         SRC["🎵 Desktop Audio<br/>Windows Mix"]
         PROD["Capture Thread<br/>Event Loopback"]
-        CONS["Pacing Thread<br/>128-Frame Packets"]
+        CONS["Pacing Thread<br/>160-Frame Packets"]
         SRC --> PROD --> CONS
     end
 
@@ -258,9 +258,9 @@ $$\text{Master Time} = \text{Local Time} + \theta + (\alpha - 1) \cdot (\text{Lo
 
 Every audio datagram is sized carefully for wireless reliability:
 
-- **128 stereo frames per packet** at 32-bit float = **1,024 bytes** of raw audio data (+ ~24 bytes of binary header overhead = **~1,048 bytes total**).
+- **160 stereo frames per packet** at 32-bit float = **1,280 bytes** of raw audio data (+ ~30 bytes of metadata including source sample rate & channel count = **~1,310 bytes total**).
 - Staying cleanly beneath the **1,472-byte** standard Ethernet/Wi-Fi UDP payload limit guarantees **zero IP fragmentation** — eliminating silent packet drops and audio crackling caused by lost fragments.
-- Each packet schedules playback **200 ms ahead** of capture time, giving receivers enough headroom to reorder packets, absorb wireless jitter, and play simultaneously across devices.
+- Each packet schedules playback **250 ms ahead** of capture time, giving receivers enough headroom to reorder packets, resample smoothly to native DAC rates, and stay tightly phase-locked across multiple speakers.
 
 </details>
 

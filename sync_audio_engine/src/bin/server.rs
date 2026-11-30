@@ -48,7 +48,9 @@ fn start_audio_broadcast() {
 
             let packet = AudioPacket {
                 sequence_number,
-                target_play_time: now_micros() + 200_000, 
+                target_play_time: now_micros() + 250_000,
+                sample_rate,
+                channels: 2,
                 samples: chunk,
             };
             sequence_number += 1;

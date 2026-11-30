@@ -22,10 +22,14 @@ pub struct SyncPong {
 /// The actual audio payload broadcasted by the Master.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AudioPacket {
-    // A sequential number to detect dropped UDP packets
-    pub sequence_number: u64, 
-    // The Shared Global Time this chunk MUST be played at
-    pub target_play_time: u64, 
-    // The raw floating-point audio samples
-    pub samples: Vec<f32>, 
-}   
+    /// A sequential number to detect dropped UDP packets
+    pub sequence_number: u64,
+    /// The Shared Global Time this chunk MUST start playing at (microseconds)
+    pub target_play_time: u64,
+    /// Source sample rate in Hz (e.g. 44100, 48000)
+    pub sample_rate: u32,
+    /// Source interleaved channel count (e.g. 2 for stereo)
+    pub channels: u16,
+    /// The raw interleaved floating-point audio samples
+    pub samples: Vec<f32>,
+}
