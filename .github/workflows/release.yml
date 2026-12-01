@@ -20,7 +20,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
           cache-dependency-path: audio_hub/package-lock.json
 
@@ -39,15 +39,21 @@ jobs:
           npm ci
           npm run tauri build -- --bundles nsis
 
-      - name: Stage Windows release assets
+      - name: Verify & stage Windows release assets
         shell: pwsh
         run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/setup-pc-speaker-sync.ps1" -VerifyOnly
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           $nsis = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $nsis) { throw "NSIS setup installer was not produced." }
           Copy-Item $nsis.FullName "release-artifacts/AudioSync-Hub-Windows-Setup.exe"
           Copy-Item "target/release/audio_hub.exe" "release-artifacts/AudioSync-Hub-Windows-Portable.exe"
           Copy-Item "scripts/setup-pc-speaker-sync.ps1" "release-artifacts/setup-pc-speaker-sync.ps1"
+
+          New-Item -ItemType Directory -Force -Path kit-stage/drivers/virtual-audio-driver | Out-Null
+          Copy-Item "scripts/setup-pc-speaker-sync.ps1" "kit-stage/setup-pc-speaker-sync.ps1"
+          Copy-Item "drivers/virtual-audio-driver/*" "kit-stage/drivers/virtual-audio-driver/"
+          Compress-Archive -Path "kit-stage/*" -DestinationPath "release-artifacts/AudioSync-PC-Speaker-Sync-Kit.zip" -Force
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
@@ -62,10 +68,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Linux audio dev headers for shared engine check
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
           cache-dependency-path: audio_node_mobile/package-lock.json
 
@@ -95,7 +104,7 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
 
       - name: Test shared sync engine
-        run: cargo test -p sync_audio_engine
+        run: cargo test --lib -p sync_audio_engine
 
       - name: Build Universal Release APK
         working-directory: audio_node_mobile
@@ -140,5 +149,6 @@ jobs:
             release-artifacts/AudioSync-Hub-Windows-Setup.exe
             release-artifacts/AudioSync-Hub-Windows-Portable.exe
             release-artifacts/AudioSync-Android-Universal.apk
+            release-artifacts/AudioSync-PC-Speaker-Sync-Kit.zip
             release-artifacts/setup-pc-speaker-sync.ps1
             release-artifacts/SHA256SUMS.txt
