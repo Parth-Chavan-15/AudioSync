@@ -10,9 +10,11 @@ edition = "2021"
 # only need serde + bincode (the protocol structs); Cargo compiles only the lib.
 
 [dependencies]
-# Required by lib (protocol structs serialization)
+# Required by lib (protocol structs, pure-Rust FEC codec, seqlock clock, playout & socket tuning)
 bincode = "1.3.3"
+crossbeam-channel = "0.5"
 serde = { version = "1.0.228", features = ["derive"] }
+socket2 = "0.6"
 
 # Required by src/bin/* test harness only
 cpal = "0.15.3"

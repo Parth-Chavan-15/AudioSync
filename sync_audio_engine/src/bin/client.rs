@@ -1,5 +1,6 @@
 // src/bin/client.rs
-use sync_audio_engine::protocol::{AudioPacket, SyncPing, SyncPong};
+use sync_audio_engine::codec::decode_slice;
+use sync_audio_engine::protocol::{AudioPacket, DecodedAudioFrame, SyncPing, SyncPong};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::UdpSocket as StdUdpSocket;
@@ -32,7 +33,7 @@ impl ClockState {
 }
 
 // A thread-safe, auto-sorting queue for incoming network audio
-type AudioBuffer = Arc<Mutex<BTreeMap<u64, AudioPacket>>>;
+type AudioBuffer = Arc<Mutex<BTreeMap<u64, DecodedAudioFrame>>>;
 
 /// Boots the network receiver and the hardware audio driver
 fn start_audio_engine(clock_state: Arc<Mutex<ClockState>>, buffer: AudioBuffer) {
@@ -45,11 +46,23 @@ fn start_audio_engine(clock_state: Arc<Mutex<ClockState>>, buffer: AudioBuffer) 
         loop {
             if let Ok((len, _)) = socket.recv_from(&mut buf) {
                 if let Ok(packet) = bincode::deserialize::<AudioPacket>(&buf[..len]) {
-                // Print a message the moment the 100th packet hits the network card
                     if packet.sequence_number == 100 {
-                    println!(">>> SUCCESS: AUDIO PACKETS ARE ARRIVING! <<<");
+                        println!(">>> SUCCESS: AUDIO PACKETS ARE ARRIVING! <<<");
                     }
-                buffer_clone.lock().unwrap().insert(packet.sequence_number, packet);
+                    let samples = decode_slice(
+                        &packet.primary_data,
+                        packet.primary_frames as usize,
+                        packet.channels,
+                        packet.primary_encoding,
+                    );
+                    let frame = DecodedAudioFrame {
+                        sequence_number: packet.sequence_number,
+                        target_play_time: packet.target_play_time,
+                        sample_rate: packet.sample_rate,
+                        channels: packet.channels,
+                        samples,
+                    };
+                    buffer_clone.lock().unwrap().insert(packet.sequence_number, frame);
                 }
             }
         }
@@ -149,7 +162,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for _ in 0..50 {
         let t0 = now_micros();
-        let ping = SyncPing { client_send_time: t0 };
+        let ping = SyncPing {
+            client_send_time: t0,
+            client_id: 1,
+            underruns: 0,
+            drops_recovered: 0,
+            drops_unrecovered: 0,
+            queue_headroom_us: 0,
+        };
         socket.send(&bincode::serialize(&ping)?).await?;
 
         if let Ok(Ok(len)) = tokio::time::timeout(Duration::from_millis(100), socket.recv(&mut buf)).await {
@@ -219,7 +239,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Keep the main thread alive, and ping the server once a second
     // so the React Dashboard knows this node is still active.
     loop {
-        let heartbeat = SyncPing { client_send_time: now_micros() };
+        let heartbeat = SyncPing {
+            client_send_time: now_micros(),
+            client_id: 1,
+            underruns: 0,
+            drops_recovered: 0,
+            drops_unrecovered: 0,
+            queue_headroom_us: 0,
+        };
         if let Ok(bytes) = bincode::serialize(&heartbeat) {
             // Fire a pulse to the server
             let _ = socket.send(&bytes).await;

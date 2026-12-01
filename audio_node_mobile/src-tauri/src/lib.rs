@@ -14,15 +14,18 @@ use oboe::{
 };
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tauri::{command, AppHandle, Emitter, State};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
-// Shared wire-protocol types — defined once in sync_audio_engine::protocol.
-use sync_audio_engine::protocol::{AudioPacket, SyncPing, SyncPong};
+use sync_audio_engine::clock::{ClockState, MonoClock};
+use sync_audio_engine::fec::FecReceiver;
+use sync_audio_engine::net::{tune_std_udp_socket, tune_tokio_udp_socket, DSCP_EF_TOS};
+use sync_audio_engine::playout::PlayoutEngine;
+use sync_audio_engine::protocol::{AudioPacket, DecodedAudioFrame, SyncPing, SyncPong};
 
 #[derive(Clone, Serialize)]
 struct SyncTelemetry {
@@ -30,89 +33,33 @@ struct SyncTelemetry {
     alpha: f64,
     theta: f64,
     latency: f64,
-}
-
-fn now_micros() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_micros() as u64
+    buffer_ms: f64,
+    drops_recovered: u32,
+    drops_unrecovered: u32,
+    underruns: u32,
 }
 
 struct AppState {
     is_connected: Arc<AtomicBool>,
+    local_trim_us: Arc<AtomicI32>,
 }
 
-/// Unified monotonic clock domain shared across sync calibration and RT audio callback.
-#[derive(Clone, Copy)]
-struct MonoClock {
-    mono_epoch: Instant,
-    wall_epoch_us: u64,
+struct NodeStats {
+    client_id: u64,
+    underruns: AtomicU32,
+    drops_recovered: AtomicU32,
+    drops_unrecovered: AtomicU32,
+    queue_headroom_us: AtomicI32,
+    hub_trim_us: AtomicI32,
+    local_trim_us: Arc<AtomicI32>,
+    playout_buffer_us: AtomicU32,
 }
 
-impl MonoClock {
-    fn new() -> Self {
-        Self {
-            mono_epoch: Instant::now(),
-            wall_epoch_us: now_micros(),
-        }
-    }
-
-    #[inline]
-    fn local_now_us(&self) -> f64 {
-        self.wall_epoch_us as f64 + (self.mono_epoch.elapsed().as_nanos() as f64) * 1e-3
-    }
-}
-
-/// Lock-free seqlock storing calibrated linear clock mapping (`t0` fixed at connection epoch).
-struct ClockState {
-    t0: f64,
-    seq: AtomicU64,
-    alpha: AtomicU64,
-    theta: AtomicU64,
-}
-
-impl ClockState {
-    fn new(t0: f64, alpha: f64, theta: f64) -> Self {
-        Self {
-            t0,
-            seq: AtomicU64::new(0),
-            alpha: AtomicU64::new(alpha.to_bits()),
-            theta: AtomicU64::new(theta.to_bits()),
-        }
-    }
-
-    #[inline]
-    fn get(&self) -> (f64, f64, f64) {
-        loop {
-            let s1 = self.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let alpha = f64::from_bits(self.alpha.load(Ordering::Relaxed));
-            let theta = f64::from_bits(self.theta.load(Ordering::Relaxed));
-            std::sync::atomic::fence(Ordering::Acquire);
-            let s2 = self.seq.load(Ordering::Relaxed);
-            if s1 == s2 {
-                return (self.t0, alpha, theta);
-            }
-        }
-    }
-
-    fn set(&self, alpha: f64, theta: f64) {
-        let s = self.seq.load(Ordering::Relaxed);
-        self.seq.store(s.wrapping_add(1), Ordering::Release);
-        self.alpha.store(alpha.to_bits(), Ordering::Relaxed);
-        self.theta.store(theta.to_bits(), Ordering::Relaxed);
-        self.seq.store(s.wrapping_add(2), Ordering::Release);
-    }
-
-    #[inline]
-    fn master_now_us(&self, mono: &MonoClock) -> f64 {
-        let local_now = mono.local_now_us();
-        let (t0, alpha, theta) = self.get();
-        (local_now + theta + (alpha - 1.0) * (local_now - t0)).max(0.0)
+impl NodeStats {
+    fn total_trim_us(&self) -> f64 {
+        let local = self.local_trim_us.load(Ordering::Relaxed);
+        let hub = self.hub_trim_us.load(Ordering::Relaxed);
+        (local.saturating_add(hub)).clamp(-50_000, 50_000) as f64
     }
 }
 
@@ -125,325 +72,160 @@ impl Drop for ConnectGuard {
     fn drop(&mut self) {
         if !self.defused {
             self.flag.store(false, Ordering::Release);
+            release_android_sync_locks();
         }
     }
 }
 
-/// Sample-accurate audio playout engine with ordered jitter queue, adaptive PI rate
-/// control (linear interpolation), inline gap smoothing, and click-free fades.
-struct PlayoutEngine {
-    pkt_rx: Receiver<AudioPacket>,
-    queue: VecDeque<AudioPacket>,
-    out_rate: f64,
-    started: bool,
-    src_pos: f64,
-    gap_frames_remaining: usize,
-    filtered_err_us: f64,
-    err_integral: f64,
-    fade_gain: f32,
-    last_l: f32,
-    last_r: f32,
-    last_err_us: f64,
-    last_rate_adj: f64,
+/// Smooth hardware DAC latency estimator that eliminates Oboe AAudio MMAP DMA timestamp sawtooth
+/// (~1.9 ms quantization swings) before locking initial playback phase.
+#[cfg(any(target_os = "android", test))]
+struct HwLatencyFilter {
+    warmup_samples_us: Vec<f64>,
+    warmup_callbacks: u32,
+    settled: bool,
+    estimate_us: f64,
 }
 
-impl PlayoutEngine {
-    fn new(pkt_rx: Receiver<AudioPacket>, out_rate: u32) -> Self {
+#[cfg(any(target_os = "android", test))]
+impl HwLatencyFilter {
+    fn new(default_us: f64) -> Self {
         Self {
-            pkt_rx,
-            queue: VecDeque::with_capacity(256),
-            out_rate: out_rate.max(1) as f64,
-            started: false,
-            src_pos: 0.0,
-            gap_frames_remaining: 0,
-            filtered_err_us: 0.0,
-            err_integral: 0.0,
-            fade_gain: 0.0,
-            last_l: 0.0,
-            last_r: 0.0,
-            last_err_us: 0.0,
-            last_rate_adj: 0.0,
+            warmup_samples_us: Vec::with_capacity(16),
+            warmup_callbacks: 0,
+            settled: false,
+            estimate_us: default_us,
         }
     }
 
-    #[inline]
-    fn packet_frames(pkt: &AudioPacket) -> usize {
-        let ch = pkt.channels.max(1) as usize;
-        pkt.samples.len() / ch
-    }
-
-    #[inline]
-    fn packet_duration_us(pkt: &AudioPacket) -> f64 {
-        let frames = Self::packet_frames(pkt) as f64;
-        let rate = pkt.sample_rate.max(1) as f64;
-        (frames / rate) * 1_000_000.0
-    }
-
-    #[inline]
-    fn read_stereo(pkt: &AudioPacket, frame_idx: usize) -> (f32, f32) {
-        let ch = pkt.channels.max(1) as usize;
-        let base = frame_idx * ch;
-        let l = pkt.samples[base];
-        let r = if ch >= 2 { pkt.samples[base + 1] } else { l };
-        (l, r)
-    }
-
-    fn drain_packets(&mut self) {
-        while let Ok(pkt) = self.pkt_rx.try_recv() {
-            if Self::packet_frames(&pkt) == 0 || pkt.sample_rate == 0 {
-                continue;
-            }
-
-            let insert_sorted = match self.queue.back() {
-                None => true,
-                Some(back) if pkt.target_play_time > back.target_play_time => true,
-                Some(back) if pkt.target_play_time == back.target_play_time => continue,
-                _ => false,
-            };
-
-            if insert_sorted {
-                self.queue.push_back(pkt);
-            } else if let Some(pos) = self
-                .queue
-                .iter()
-                .position(|p| p.target_play_time >= pkt.target_play_time)
-            {
-                if self.queue[pos].target_play_time != pkt.target_play_time {
-                    self.queue.insert(pos, pkt);
+    fn update(&mut self, measured_ms: Option<f64>, fallback_buf_frames: i32, rate: i32) -> Option<f64> {
+        if let Some(ms) = measured_ms.filter(|ms| ms.is_finite() && (0.0..=500.0).contains(ms)) {
+            let measured_us = ms * 1000.0;
+            if !self.settled {
+                self.warmup_samples_us.push(measured_us);
+                if self.warmup_samples_us.len() >= 16 {
+                    self.warmup_samples_us
+                        .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    // Trimmed mean over middle 12 samples strips out peak DMA sawtooth spikes
+                    let mid = &self.warmup_samples_us[2..14];
+                    self.estimate_us = mid.iter().sum::<f64>() / mid.len() as f64;
+                    self.settled = true;
+                    return Some(self.estimate_us);
                 }
+                return None;
             }
+            self.estimate_us = self.estimate_us * 0.992 + measured_us * 0.008;
+            return Some(self.estimate_us);
+        }
 
-            while self.queue.len() > 240 {
-                self.queue.pop_front();
-                if self.queue.len() == 240 {
-                    self.started = false;
-                }
-            }
+        self.warmup_callbacks += 1;
+        if self.settled {
+            Some(self.estimate_us)
+        } else if self.warmup_callbacks >= 36 {
+            let r = rate.max(8000) as f64;
+            let buf = fallback_buf_frames.max(256) as f64;
+            self.estimate_us = ((buf / r) * 1_000_000.0 + 15_000.0).clamp(12_000.0, 200_000.0);
+            self.settled = true;
+            Some(self.estimate_us)
+        } else {
+            None
         }
     }
+}
 
-    fn fade_to_zero<F>(&mut self, start_idx: usize, out_frames: usize, write_stereo: &mut F)
-    where
-        F: FnMut(usize, f32, f32),
-    {
-        for i in start_idx..out_frames {
-            if self.last_l.abs() > 1e-5 || self.last_r.abs() > 1e-5 {
-                self.last_l *= 0.85;
-                self.last_r *= 0.85;
-            } else {
-                self.last_l = 0.0;
-                self.last_r = 0.0;
-            }
-            write_stereo(i, self.last_l, self.last_r);
-        }
-        self.started = false;
-        self.gap_frames_remaining = 0;
-        self.fade_gain = 0.0;
-    }
+#[cfg(target_os = "android")]
+mod android_bridge {
+    use jni::objects::{JObject, JObjectArray, JString};
+    use jni::JavaVM;
 
-    /// Renders `out_frames` synchronized to the **physical speaker presentation time**
-    /// `speaker_master_now_us` (= master clock at callback + hardware DAC latency).
-    fn render<F>(
-        &mut self,
-        out_frames: usize,
-        connected: bool,
-        speaker_master_now_us: f64,
-        mut write_stereo: F,
-    ) where
-        F: FnMut(usize, f32, f32),
-    {
-        self.drain_packets();
-
-        if !connected || out_frames == 0 {
-            self.fade_to_zero(0, out_frames, &mut write_stereo);
+    pub fn acquire_sync_locks() {
+        let ctx = ndk_context::android_context();
+        if ctx.vm().is_null() || ctx.context().is_null() {
             return;
         }
-
-        let out_buf_dur_us = (out_frames as f64 / self.out_rate) * 1_000_000.0;
-        let mut out_idx = 0usize;
-
-        // Initial sample-accurate phase lock
-        if !self.started {
-            while let Some(front) = self.queue.front() {
-                if (front.target_play_time as f64) + Self::packet_duration_us(front)
-                    <= speaker_master_now_us
-                {
-                    self.queue.pop_front();
-                } else {
-                    break;
-                }
-            }
-
-            let Some(front) = self.queue.front() else {
-                self.fade_to_zero(0, out_frames, &mut write_stereo);
-                return;
-            };
-
-            let start_us = front.target_play_time as f64;
-            if start_us > speaker_master_now_us + out_buf_dur_us {
-                self.fade_to_zero(0, out_frames, &mut write_stereo);
-                return;
-            }
-
-            if start_us > speaker_master_now_us {
-                let lead_silence = (((start_us - speaker_master_now_us) * self.out_rate)
-                    / 1_000_000.0)
-                    .round() as usize;
-                let lead_silence = lead_silence.min(out_frames);
-                for i in 0..lead_silence {
-                    write_stereo(i, 0.0, 0.0);
-                }
-                out_idx = lead_silence;
-                self.src_pos = 0.0;
-            } else {
-                self.src_pos =
-                    ((speaker_master_now_us - start_us) * front.sample_rate as f64) / 1_000_000.0;
-            }
-
-            self.started = true;
-            self.gap_frames_remaining = 0;
-            self.fade_gain = 0.0;
-            self.filtered_err_us = 0.0;
-            self.err_integral = 0.0;
+        let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return;
+        };
+        let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+        if env.call_method(&activity, "acquireSyncLocks", "()V", &[]).is_err() {
+            let _ = env.exception_clear();
         }
+        std::mem::forget(activity);
+    }
 
-        if out_idx >= out_frames {
+    pub fn release_sync_locks() {
+        let ctx = ndk_context::android_context();
+        if ctx.vm().is_null() || ctx.context().is_null() {
             return;
         }
-
-        // Compute exact sync error at current stream cursor vs speaker presentation clock
-        if self.gap_frames_remaining == 0 {
-            let Some(front) = self.queue.front() else {
-                self.fade_to_zero(out_idx, out_frames, &mut write_stereo);
-                return;
-            };
-
-            let out_master_time =
-                speaker_master_now_us + (out_idx as f64 / self.out_rate) * 1_000_000.0;
-            let stream_time = front.target_play_time as f64
-                + (self.src_pos / front.sample_rate as f64) * 1_000_000.0;
-            let error_us = stream_time - out_master_time;
-            self.last_err_us = error_us;
-
-            // Large deviation (>35 ms): fade out smoothly and re-lock on next callback
-            if error_us.abs() > 35_000.0 {
-                self.fade_to_zero(out_idx, out_frames, &mut write_stereo);
-                return;
-            }
-
-            // Smooth, heavily damped PI phase-locked resampler (±0.15% max, ±150 µs quiet deadband)
-            // Heavy EMA averages out ~2 ms AAudio MMAP DMA timestamp sawtooth cleanly.
-            self.filtered_err_us = self.filtered_err_us * 0.985 + error_us * 0.015;
-            if self.filtered_err_us.abs() > 150.0 {
-                self.err_integral =
-                    (self.err_integral + self.filtered_err_us * 0.004).clamp(-15_000.0, 15_000.0);
-            }
-            let p_term = if self.filtered_err_us.abs() <= 150.0 {
-                0.0
-            } else {
-                self.filtered_err_us * 1.2e-6
-            };
-            self.last_rate_adj = -(p_term + self.err_integral * 8e-8).clamp(-0.0015, 0.0015);
+        let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return;
+        };
+        let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+        if env.call_method(&activity, "releaseSyncLocks", "()V", &[]).is_err() {
+            let _ = env.exception_clear();
         }
-
-        let rate_adj = self.last_rate_adj;
-
-        while out_idx < out_frames {
-            // Drain any inline gap silence while preserving exact timeline
-            if self.gap_frames_remaining > 0 {
-                self.last_l *= 0.85;
-                self.last_r *= 0.85;
-                write_stereo(out_idx, self.last_l, self.last_r);
-                self.gap_frames_remaining -= 1;
-                if self.gap_frames_remaining == 0 {
-                    self.fade_gain = 0.0;
-                }
-                out_idx += 1;
-                continue;
-            }
-
-            let (front_frames, src_rate) = match self.queue.front() {
-                Some(p) => (Self::packet_frames(p), p.sample_rate.max(1) as f64),
-                None => {
-                    self.fade_to_zero(out_idx, out_frames, &mut write_stereo);
-                    return;
-                }
-            };
-
-            if self.src_pos >= front_frames as f64 {
-                let overshoot = self.src_pos - front_frames as f64;
-                let expected_next_start = self
-                    .queue
-                    .front()
-                    .map(|p| {
-                        p.target_play_time as f64 + (front_frames as f64 / src_rate) * 1_000_000.0
-                    })
-                    .unwrap_or(0.0);
-
-                self.queue.pop_front();
-
-                match self.queue.front() {
-                    Some(next) => {
-                        let gap_us = next.target_play_time as f64 - expected_next_start;
-                        if gap_us > 30_000.0 {
-                            self.fade_to_zero(out_idx, out_frames, &mut write_stereo);
-                            return;
-                        } else if gap_us > 1_500.0 {
-                            // 1–8 dropped packets: inject exact silent frames inline so timeline
-                            // never shifts ahead and click disappears.
-                            self.gap_frames_remaining =
-                                ((gap_us * self.out_rate) / 1_000_000.0).round() as usize;
-                            self.src_pos = 0.0;
-                        } else if gap_us < -1_500.0 {
-                            self.src_pos = ((-gap_us * next.sample_rate as f64) / 1_000_000.0
-                                + overshoot)
-                                .max(0.0);
-                        } else {
-                            self.src_pos = overshoot;
-                        }
-                    }
-                    None => {
-                        self.fade_to_zero(out_idx, out_frames, &mut write_stereo);
-                        return;
-                    }
-                }
-                continue;
-            }
-
-            let front = self.queue.front().unwrap();
-            let i0 = self.src_pos.floor() as usize;
-            let frac = (self.src_pos - i0 as f64) as f32;
-            let (l0, r0) = Self::read_stereo(front, i0);
-
-            let (l1, r1) = if i0 + 1 < front_frames {
-                Self::read_stereo(front, i0 + 1)
-            } else if let Some(next) = self.queue.get(1) {
-                let expected_end =
-                    front.target_play_time as f64 + (front_frames as f64 / src_rate) * 1_000_000.0;
-                if (next.target_play_time as f64 - expected_end).abs() <= 1_500.0
-                    && Self::packet_frames(next) > 0
-                {
-                    Self::read_stereo(next, 0)
-                } else {
-                    (l0, r0)
-                }
-            } else {
-                (l0, r0)
-            };
-
-            self.fade_gain = (self.fade_gain + (1.0 / 64.0)).min(1.0);
-            let l = (l0 + (l1 - l0) * frac) * self.fade_gain;
-            let r = (r0 + (r1 - r0) * frac) * self.fade_gain;
-            self.last_l = l;
-            self.last_r = r;
-
-            write_stereo(out_idx, l, r);
-
-            let step = (src_rate / self.out_rate) * (1.0 + rate_adj);
-            self.src_pos += step;
-            out_idx += 1;
-        }
+        std::mem::forget(activity);
     }
+
+    pub fn get_lan_broadcast_targets() -> Vec<String> {
+        let mut out = Vec::new();
+        let ctx = ndk_context::android_context();
+        if ctx.vm().is_null() || ctx.context().is_null() {
+            return out;
+        }
+        let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+            return out;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return out;
+        };
+        let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+        let res = env.call_method(&activity, "getLanBroadcastTargets", "()[Ljava/lang/String;", &[]);
+        std::mem::forget(activity);
+
+        let Ok(val) = res else {
+            let _ = env.exception_clear();
+            return out;
+        };
+        let Ok(arr_obj) = val.l() else {
+            return out;
+        };
+        if arr_obj.is_null() {
+            return out;
+        }
+        let arr: JObjectArray = arr_obj.into();
+        let Ok(len) = env.get_array_length(&arr) else {
+            let _ = env.exception_clear();
+            return out;
+        };
+        for i in 0..len {
+            if let Ok(elem) = env.get_object_array_element(&arr, i) {
+                let jstr: JString = elem.into();
+                let s: Option<String> = env.get_string(&jstr).ok().map(Into::into);
+                if let Some(target) = s {
+                    out.push(target);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn acquire_android_sync_locks() {
+    #[cfg(target_os = "android")]
+    android_bridge::acquire_sync_locks();
+}
+
+fn release_android_sync_locks() {
+    #[cfg(target_os = "android")]
+    android_bridge::release_sync_locks();
 }
 
 #[cfg(target_os = "android")]
@@ -452,57 +234,47 @@ struct OboeCallbackState {
     play_flag: Arc<AtomicBool>,
     clock_state: Arc<ClockState>,
     mono_clock: MonoClock,
-    hw_lat_ready: bool,
-    warmup_callbacks: u32,
-    last_hw_latency_us: f64,
+    hw_filter: HwLatencyFilter,
+    stats: Arc<NodeStats>,
     callback_count: u64,
 }
 
 #[cfg(target_os = "android")]
 impl OboeCallbackState {
-    fn update_hw_latency(&mut self, stream: &mut dyn AudioOutputStreamSafe) -> Option<f64> {
+    fn next_speaker_now_us(&mut self, stream: &mut dyn AudioOutputStreamSafe) -> Option<f64> {
         let rate = stream.get_sample_rate();
         if rate > 0 {
             self.engine.out_rate = rate as f64;
         }
-
-        match stream.calculate_latency_millis() {
-            Ok(ms) if ms.is_finite() && (0.0..=500.0).contains(&ms) => {
-                self.hw_lat_ready = true;
-                self.last_hw_latency_us = ms * 1000.0;
-                Some(self.last_hw_latency_us)
-            }
-            _ => {
-                self.warmup_callbacks += 1;
-                if self.hw_lat_ready {
-                    Some(self.last_hw_latency_us)
-                } else if self.warmup_callbacks >= 30 {
-                    // Fallback for OpenSL ES / legacy Android streams lacking getTimestamp:
-                    // estimate from active stream buffer size + HAL mixer overhead.
-                    let rate = stream.get_sample_rate().max(8000) as f64;
-                    let buf_frames = stream.get_buffer_size_in_frames().max(256) as f64;
-                    self.last_hw_latency_us = ((buf_frames / rate) * 1_000_000.0 + 15_000.0)
-                        .clamp(12_000.0, 200_000.0);
-                    self.hw_lat_ready = true;
-                    Some(self.last_hw_latency_us)
-                } else {
-                    None
-                }
-            }
-        }
+        let measured_ms = stream.calculate_latency_millis().ok();
+        let hw_latency_us = self.hw_filter.update(
+            measured_ms,
+            stream.get_buffer_size_in_frames(),
+            rate,
+        )?;
+        let trim_us = self.stats.total_trim_us();
+        Some(self.clock_state.master_now_us(&self.mono_clock) + hw_latency_us - trim_us)
     }
 
-    fn log_telemetry(&self, stream: &dyn AudioOutputStreamSafe) {
+    fn publish_stats(&mut self, stream: &dyn AudioOutputStreamSafe) {
+        self.stats
+            .underruns
+            .store(self.engine.underruns, Ordering::Relaxed);
+        self.stats
+            .queue_headroom_us
+            .store(self.engine.queue_headroom_us, Ordering::Relaxed);
+
         if self.callback_count % 500 == 0 {
             let xruns = stream.get_xrun_count().unwrap_or(-1);
             eprintln!(
-                "OBOE SYNC: rate={}Hz mode={:?} hw_lat={:.2}ms err={:.0}us adj={:.1}ppm q={} xruns={}",
+                "OBOE SYNC: rate={}Hz mode={:?} hw_lat={:.2}ms err={:.0}us adj={:.1}ppm q={} under={} xruns={}",
                 stream.get_sample_rate(),
                 stream.get_performance_mode(),
-                self.last_hw_latency_us / 1000.0,
+                self.hw_filter.estimate_us / 1000.0,
                 self.engine.last_err_us,
                 self.engine.last_rate_adj * 1_000_000.0,
                 self.engine.queue.len(),
+                self.engine.underruns,
                 xruns
             );
         }
@@ -532,21 +304,19 @@ impl AudioOutputCallback for OboeF32Callback {
         self.0.callback_count += 1;
         let connected = self.0.play_flag.load(Ordering::Acquire);
 
-        let Some(hw_latency_us) = self.0.update_hw_latency(audio_stream) else {
+        let Some(speaker_master_now) = self.0.next_speaker_now_us(audio_stream) else {
             audio_data.fill((0.0, 0.0));
             return DataCallbackResult::Continue;
         };
 
-        let speaker_master_now = self.0.clock_state.master_now_us(&self.0.mono_clock) + hw_latency_us;
         let out_frames = audio_data.len();
-
         self.0
             .engine
             .render(out_frames, connected, speaker_master_now, |idx, l, r| {
                 audio_data[idx] = (l, r);
             });
 
-        self.0.log_telemetry(audio_stream);
+        self.0.publish_stats(audio_stream);
         DataCallbackResult::Continue
     }
 }
@@ -574,12 +344,11 @@ impl AudioOutputCallback for OboeI16Callback {
         self.0.callback_count += 1;
         let connected = self.0.play_flag.load(Ordering::Acquire);
 
-        let Some(hw_latency_us) = self.0.update_hw_latency(audio_stream) else {
+        let Some(speaker_master_now) = self.0.next_speaker_now_us(audio_stream) else {
             audio_data.fill((0, 0));
             return DataCallbackResult::Continue;
         };
 
-        let speaker_master_now = self.0.clock_state.master_now_us(&self.0.mono_clock) + hw_latency_us;
         let out_frames = audio_data.len();
         let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0) as i16;
 
@@ -589,7 +358,7 @@ impl AudioOutputCallback for OboeI16Callback {
                 audio_data[idx] = (to_i16(l), to_i16(r));
             });
 
-        self.0.log_telemetry(audio_stream);
+        self.0.publish_stats(audio_stream);
         DataCallbackResult::Continue
     }
 }
@@ -604,7 +373,6 @@ fn run_oboe_stream<F>(
     F: AudioOutputCallback + Send,
 {
     let burst = stream.get_frames_per_burst().max(64);
-    // 4x burst (~8 ms on FastMixer) avoids debug/scheduler xruns while preserving LowLatency.
     let _ = stream.set_buffer_size_in_frames(burst * 4);
     eprintln!(
         "OBOE INIT ({}): api={:?} rate={}Hz burst={} buf={} mode={:?} sharing={:?}",
@@ -636,22 +404,21 @@ fn spawn_audio_thread(
     keepalive_flag: Arc<AtomicBool>,
     clock_state: Arc<ClockState>,
     mono_clock: MonoClock,
-    pkt_rx: Receiver<AudioPacket>,
+    pkt_rx: Receiver<DecodedAudioFrame>,
+    stats: Arc<NodeStats>,
     init_tx: tokio::sync::oneshot::Sender<bool>,
 ) {
     std::thread::spawn(move || {
-        let make_state = |rx: Receiver<AudioPacket>| OboeCallbackState {
+        let make_state = |rx: Receiver<DecodedAudioFrame>| OboeCallbackState {
             engine: PlayoutEngine::new(rx, 48_000),
             play_flag: play_flag.clone(),
             clock_state: clock_state.clone(),
             mono_clock,
-            hw_lat_ready: false,
-            warmup_callbacks: 0,
-            last_hw_latency_us: 12_000.0,
+            hw_filter: HwLatencyFilter::new(12_000.0),
+            stats: stats.clone(),
             callback_count: 0,
         };
 
-        // Attempt 1: LowLatency F32
         let builder_f32 = AudioStreamBuilder::default()
             .set_output()
             .set_performance_mode(PerformanceMode::LowLatency)
@@ -670,7 +437,6 @@ fn spawn_audio_thread(
             return;
         }
 
-        // Attempt 2: LowLatency I16 (universal PCM16 on devices without F32 FastTrack)
         eprintln!("OBOE INIT: low-latency f32 failed; trying low-latency i16");
         let builder_i16 = AudioStreamBuilder::default()
             .set_output()
@@ -690,7 +456,6 @@ fn spawn_audio_thread(
             return;
         }
 
-        // Attempt 3: Standard PerformanceMode::None I16 (guaranteed OpenSL ES / legacy compatibility)
         eprintln!("OBOE INIT: low-latency i16 failed; trying standard i16 fallback");
         let builder_compat = AudioStreamBuilder::default()
             .set_output()
@@ -761,7 +526,8 @@ fn spawn_audio_thread(
     keepalive_flag: Arc<AtomicBool>,
     clock_state: Arc<ClockState>,
     mono_clock: MonoClock,
-    pkt_rx: Receiver<AudioPacket>,
+    pkt_rx: Receiver<DecodedAudioFrame>,
+    stats: Arc<NodeStats>,
     init_tx: tokio::sync::oneshot::Sender<bool>,
 ) {
     std::thread::spawn(move || {
@@ -786,10 +552,15 @@ fn spawn_audio_thread(
                 &stream_config,
                 move |data: &mut [f32], _| {
                     let connected = play_flag.load(Ordering::Acquire);
-                    let master_now = clock_state.master_now_us(&mono_clock);
+                    let master_now =
+                        clock_state.master_now_us(&mono_clock) - stats.total_trim_us();
                     engine.render(data.len() / out_ch, connected, master_now, |idx, l, r| {
                         write_output_frame_f32(data, out_ch, idx, l, r);
                     });
+                    stats.underruns.store(engine.underruns, Ordering::Relaxed);
+                    stats
+                        .queue_headroom_us
+                        .store(engine.queue_headroom_us, Ordering::Relaxed);
                 },
                 |err| eprintln!("AUDIO RUNTIME ERROR (f32): {err}"),
                 None,
@@ -798,10 +569,15 @@ fn spawn_audio_thread(
                 &stream_config,
                 move |data: &mut [i16], _| {
                     let connected = play_flag.load(Ordering::Acquire);
-                    let master_now = clock_state.master_now_us(&mono_clock);
+                    let master_now =
+                        clock_state.master_now_us(&mono_clock) - stats.total_trim_us();
                     engine.render(data.len() / out_ch, connected, master_now, |idx, l, r| {
                         write_output_frame_i16(data, out_ch, idx, l, r);
                     });
+                    stats.underruns.store(engine.underruns, Ordering::Relaxed);
+                    stats
+                        .queue_headroom_us
+                        .store(engine.queue_headroom_us, Ordering::Relaxed);
                 },
                 |err| eprintln!("AUDIO RUNTIME ERROR (i16): {err}"),
                 None,
@@ -827,9 +603,7 @@ fn spawn_audio_thread(
     });
 }
 
-/// Best-effort local Wi-Fi `/24` directed broadcast (`a.b.c.255:8080`) for Android devices and
-/// routers that filter limited global broadcast `255.255.255.255`.
-fn subnet_broadcast_addr() -> Option<String> {
+fn fallback_subnet_broadcast() -> Option<String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
     if let std::net::IpAddr::V4(ip) = sock.local_addr().ok()?.ip() {
@@ -839,10 +613,44 @@ fn subnet_broadcast_addr() -> Option<String> {
     None
 }
 
+fn build_discovery_targets(hub_ip: Option<&str>) -> Vec<String> {
+    if let Some(manual) = hub_ip.map(str::trim).filter(|s| !s.is_empty()) {
+        let target = if manual.contains(':') {
+            manual.to_string()
+        } else {
+            format!("{manual}:8080")
+        };
+        return vec![target];
+    }
+
+    let mut targets = vec!["255.255.255.255:8080".to_string()];
+    #[cfg(target_os = "android")]
+    {
+        for t in android_bridge::get_lan_broadcast_targets() {
+            if !targets.contains(&t) {
+                targets.push(t);
+            }
+        }
+    }
+    if let Some(sub) = fallback_subnet_broadcast() {
+        if !targets.contains(&sub) {
+            targets.push(sub);
+        }
+    }
+    targets
+}
+
+#[command]
+fn set_local_trim(trim_ms: f32, state: State<AppState>) {
+    let clamped = (trim_ms.clamp(-50.0, 50.0) * 1000.0).round() as i32;
+    state.local_trim_us.store(clamped, Ordering::Release);
+}
+
 #[command]
 async fn connect_to_hub(
     app_handle: AppHandle,
     state: State<'_, AppState>,
+    hub_ip: Option<String>,
 ) -> Result<String, String> {
     if state
         .is_connected
@@ -857,29 +665,47 @@ async fn connect_to_hub(
         defused: false,
     };
 
+    acquire_android_sync_locks();
     let mono_clock = MonoClock::new();
+    let client_id = mono_clock.wall_epoch_us() ^ 0x4155_4449_4F53_594E;
 
-    // 1. DISCOVERY + UNICAST INITIAL NTP CALIBRATION
+    let stats = Arc::new(NodeStats {
+        client_id,
+        underruns: AtomicU32::new(0),
+        drops_recovered: AtomicU32::new(0),
+        drops_unrecovered: AtomicU32::new(0),
+        queue_headroom_us: AtomicI32::new(0),
+        hub_trim_us: AtomicI32::new(0),
+        local_trim_us: state.local_trim_us.clone(),
+        playout_buffer_us: AtomicU32::new(95_000),
+    });
+
+    // 1. MULTI-INTERFACE DISCOVERY + UNICAST INITIAL NTP CALIBRATION
     let sync_socket = UdpSocket::bind("0.0.0.0:0")
         .await
         .map_err(|e| e.to_string())?;
     sync_socket
         .set_broadcast(true)
         .map_err(|e| e.to_string())?;
-    let subnet_bcast = subnet_broadcast_addr();
+    tune_tokio_udp_socket(&sync_socket, Some(262_144), Some(262_144), Some(DSCP_EF_TOS));
 
-    // Store (rtt_us, t1_local_us, offset_us) — only unicast replies kept once Hub IP is known!
+    let discovery_targets = build_discovery_targets(hub_ip.as_deref());
     let mut initial_samples: Vec<(u64, f64, f64)> = Vec::with_capacity(45);
     let mut server_ip = String::new();
     let mut unicast_target = String::new();
+    let mut initial_buf_ms = 95.0;
 
     let _ = app_handle.emit(
         "sync-update",
         SyncTelemetry {
-            status: "Discovering Hub on LAN...".to_string(),
+            status: "Discovering Hub on LAN / Hotspot...".to_string(),
             alpha: 1.0,
             theta: 0.0,
             latency: 0.0,
+            buffer_ms: initial_buf_ms,
+            drops_recovered: 0,
+            drops_unrecovered: 0,
+            underruns: 0,
         },
     );
 
@@ -887,12 +713,17 @@ async fn connect_to_hub(
         let t1 = mono_clock.local_now_us();
         let ping = SyncPing {
             client_send_time: t1.round() as u64,
+            client_id,
+            underruns: 0,
+            drops_recovered: 0,
+            drops_unrecovered: 0,
+            queue_headroom_us: 0,
         };
         let bytes = bincode::serialize(&ping).unwrap();
+
         if unicast_target.is_empty() {
-            let _ = sync_socket.send_to(&bytes, "255.255.255.255:8080").await;
-            if let Some(ref bcast) = subnet_bcast {
-                let _ = sync_socket.send_to(&bytes, bcast).await;
+            for dest in &discovery_targets {
+                let _ = sync_socket.send_to(&bytes, dest).await;
             }
         } else {
             let _ = sync_socket.send_to(&bytes, &unicast_target).await;
@@ -902,21 +733,25 @@ async fn connect_to_hub(
         if let Ok(Ok((len, src))) =
             timeout(Duration::from_millis(200), sync_socket.recv_from(&mut buf)).await
         {
-            let was_broadcast_discovery = unicast_target.is_empty();
-            if was_broadcast_discovery {
+            let was_discovery = unicast_target.is_empty();
+            if was_discovery {
                 server_ip = src.ip().to_string();
                 unicast_target = format!("{}:8080", server_ip);
             }
 
             let t4 = mono_clock.local_now_us();
             if let Ok(pong) = bincode::deserialize::<SyncPong>(&buf[..len]) {
-                // Skip the initial broadcast discovery ping to eliminate router DTIM asymmetry
-                if !was_broadcast_discovery {
+                initial_buf_ms = pong.playout_buffer_us as f64 / 1000.0;
+                stats
+                    .playout_buffer_us
+                    .store(pong.playout_buffer_us, Ordering::Relaxed);
+                stats.hub_trim_us.store(pong.trim_us, Ordering::Relaxed);
+
+                if !was_discovery {
                     let t2 = pong.master_recv_time as f64;
                     let t3 = pong.master_send_time as f64;
                     let rtt = ((t4 - t1) - (t3 - t2)).max(0.0);
                     let offset = ((t2 - t1) + (t3 - t4)) / 2.0;
-
                     initial_samples.push((rtt.round() as u64, t1, offset));
                 }
             }
@@ -932,16 +767,22 @@ async fn connect_to_hub(
                     alpha: 1.0,
                     theta: 0.0,
                     latency: 0.0,
+                    buffer_ms: initial_buf_ms,
+                    drops_recovered: 0,
+                    drops_unrecovered: 0,
+                    underruns: 0,
                 },
             );
         }
     }
 
     if initial_samples.len() < 8 {
-        return Err("Failed to find Master Hub on local network. Check firewall.".to_string());
+        return Err(
+            "Failed to find Master Hub on Wi-Fi / Hotspot. Ensure same network or enter Hub IP directly."
+                .to_string(),
+        );
     }
 
-    // Keep lowest-RTT 30% (minimum 4) to strip out Wi-Fi queueing spikes
     initial_samples.sort_by_key(|s| s.0);
     let keep = ((initial_samples.len() as f64 * 0.3).ceil() as usize).max(4);
     let best_samples: Vec<(u64, f64, f64)> = initial_samples.into_iter().take(keep).collect();
@@ -951,7 +792,7 @@ async fn connect_to_hub(
     let init_latency_ms: f64 =
         best_samples.iter().map(|s| (s.0 as f64 / 2.0) / 1000.0).sum::<f64>() / best_count;
 
-    let t0 = mono_clock.wall_epoch_us as f64;
+    let t0 = mono_clock.wall_epoch_us() as f64;
     let clock_state = Arc::new(ClockState::new(t0, 1.0, init_theta));
 
     let _ = app_handle.emit(
@@ -961,11 +802,15 @@ async fn connect_to_hub(
             alpha: 1.0,
             theta: init_theta,
             latency: init_latency_ms,
+            buffer_ms: initial_buf_ms,
+            drops_recovered: 0,
+            drops_unrecovered: 0,
+            underruns: 0,
         },
     );
 
-    // 2. AUDIO ENGINE (Oboe LowLatency on Android, cpal fallback on desktop)
-    let (pkt_tx, pkt_rx) = bounded::<AudioPacket>(256);
+    // 2. AUDIO ENGINE (Oboe 3-Tier LowLatency + Trimmed HW Latency Filter)
+    let (pkt_tx, pkt_rx) = bounded::<DecodedAudioFrame>(256);
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<bool>();
 
     spawn_audio_thread(
@@ -974,6 +819,7 @@ async fn connect_to_hub(
         clock_state.clone(),
         mono_clock,
         pkt_rx,
+        stats.clone(),
         init_tx,
     );
 
@@ -986,8 +832,9 @@ async fn connect_to_hub(
         return Err("Failed to initialize mobile audio device.".to_string());
     }
 
-    // THREAD 2: Direct UDP Audio Listener -> RT Channel
+    // THREAD 2: Large-SO_RCVBUF UDP Audio Listener + FEC Reconstructor -> RT Channel
     let listen_flag = state.is_connected.clone();
+    let recv_stats = stats.clone();
     std::thread::spawn(move || {
         let audio_socket = match std::net::UdpSocket::bind("0.0.0.0:8081") {
             Ok(s) => s,
@@ -997,19 +844,32 @@ async fn connect_to_hub(
             }
         };
 
+        tune_std_udp_socket(&audio_socket, Some(1_048_576), None, Some(DSCP_EF_TOS));
         let _ = audio_socket.set_read_timeout(Some(Duration::from_millis(50)));
 
+        let mut fec = FecReceiver::new();
+        let mut decoded_batch = Vec::with_capacity(4);
         let mut buf = [0u8; 8192];
+
         while listen_flag.load(Ordering::Acquire) {
             if let Ok((len, _)) = audio_socket.recv_from(&mut buf) {
                 if let Ok(packet) = bincode::deserialize::<AudioPacket>(&buf[..len]) {
-                    let _ = pkt_tx.try_send(packet);
+                    fec.ingest(&packet, &mut decoded_batch);
+                    recv_stats
+                        .drops_recovered
+                        .store(fec.drops_recovered, Ordering::Relaxed);
+                    recv_stats
+                        .drops_unrecovered
+                        .store(fec.drops_unrecovered, Ordering::Relaxed);
+                    for frame in decoded_batch.drain(..) {
+                        let _ = pkt_tx.try_send(frame);
+                    }
                 }
             }
         }
     });
 
-    // BACKGROUND SYNC TASK: Unicast OLS Linear Regression over lowest-RTT 50% of 80-pt window
+    // BACKGROUND SYNC TASK: Closed-loop telemetry + Centered OLS Linear Regression
     let sync_flag = state.is_connected.clone();
     let app_handle_bg = app_handle.clone();
     let hub_addr = unicast_target;
@@ -1022,9 +882,9 @@ async fn connect_to_hub(
                 return;
             }
         };
+        tune_tokio_udp_socket(&ka_socket, Some(262_144), Some(262_144), Some(DSCP_EF_TOS));
 
         let mut buf = [0u8; 1024];
-        // Store (rtt_us, dx_us, offset_us)
         let mut history: VecDeque<(f64, f64, f64)> = best_samples
             .iter()
             .map(|&(rtt, t1, offset)| (rtt as f64, t1 - t0, offset))
@@ -1036,6 +896,11 @@ async fn connect_to_hub(
             let t1 = mono_clock.local_now_us();
             let ping = SyncPing {
                 client_send_time: t1.round() as u64,
+                client_id: stats.client_id,
+                underruns: stats.underruns.load(Ordering::Relaxed),
+                drops_recovered: stats.drops_recovered.load(Ordering::Relaxed),
+                drops_unrecovered: stats.drops_unrecovered.load(Ordering::Relaxed),
+                queue_headroom_us: stats.queue_headroom_us.load(Ordering::Relaxed),
             };
 
             if let Ok(bytes) = bincode::serialize(&ping) {
@@ -1047,6 +912,11 @@ async fn connect_to_hub(
             {
                 let t4 = mono_clock.local_now_us();
                 if let Ok(pong) = bincode::deserialize::<SyncPong>(&buf[..len]) {
+                    stats
+                        .playout_buffer_us
+                        .store(pong.playout_buffer_us, Ordering::Relaxed);
+                    stats.hub_trim_us.store(pong.trim_us, Ordering::Relaxed);
+
                     let t2 = pong.master_recv_time as f64;
                     let t3 = pong.master_send_time as f64;
                     let rtt = ((t4 - t1) - (t3 - t2)).max(0.0);
@@ -1068,8 +938,6 @@ async fn connect_to_hub(
                         history.push_back((rtt, t1 - t0, offset));
 
                         if history.len() >= 10 {
-                            // Fit OLS only on lowest-RTT 50% of rolling window to suppress
-                            // one-sided Wi-Fi queueing jitter.
                             let mut sorted: Vec<(f64, f64, f64)> = history.iter().copied().collect();
                             sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
                             let half = (sorted.len() / 2).max(6);
@@ -1086,8 +954,6 @@ async fn connect_to_hub(
                             let mean_x = clean.iter().map(|p| p.1).sum::<f64>() / n;
                             let mean_y = clean.iter().map(|p| p.2).sum::<f64>() / n;
 
-                            // Hold unit skew until rolling window spans >= 25s so short-term Wi-Fi jitter
-                            // cannot create steep OLS slope leverage that throws off `theta`.
                             let m = if clean.len() >= 20 && x_span >= 25_000_000.0 {
                                 let mut sum_xx = 0.0_f64;
                                 let mut sum_xy = 0.0_f64;
@@ -1107,10 +973,11 @@ async fn connect_to_hub(
                             };
 
                             let new_alpha = 1.0 + m;
-                            let target_theta = mean_y - m * mean_x;
-                            smoothed_theta += (target_theta - smoothed_theta) * 0.08;
+                            // Publish theta centered at `t_ref = t0 + mean_x` (zero long-run lever arm)
+                            smoothed_theta += (mean_y - smoothed_theta) * 0.08;
+                            let t_ref = t0 + mean_x;
 
-                            clock_state.set(new_alpha, smoothed_theta);
+                            clock_state.set(t_ref, new_alpha, smoothed_theta);
 
                             let _ = app_handle_bg.emit(
                                 "sync-update",
@@ -1119,6 +986,12 @@ async fn connect_to_hub(
                                     alpha: new_alpha,
                                     theta: smoothed_theta,
                                     latency: latency_ms,
+                                    buffer_ms: pong.playout_buffer_us as f64 / 1000.0,
+                                    drops_recovered: stats.drops_recovered.load(Ordering::Relaxed),
+                                    drops_unrecovered: stats
+                                        .drops_unrecovered
+                                        .load(Ordering::Relaxed),
+                                    underruns: stats.underruns.load(Ordering::Relaxed),
                                 },
                             );
                         }
@@ -1137,6 +1010,7 @@ async fn connect_to_hub(
 #[command]
 fn disconnect(state: State<AppState>) -> String {
     state.is_connected.store(false, Ordering::Release);
+    release_android_sync_locks();
     "Disconnected.".to_string()
 }
 
@@ -1146,8 +1020,13 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
             is_connected: Arc::new(AtomicBool::new(false)),
+            local_trim_us: Arc::new(AtomicI32::new(0)),
         })
-        .invoke_handler(tauri::generate_handler![connect_to_hub, disconnect])
+        .invoke_handler(tauri::generate_handler![
+            connect_to_hub,
+            disconnect,
+            set_local_trim
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -1167,157 +1046,41 @@ pub extern "C" fn __gxx_personality_v0() -> i32 {
     0
 }
 
-// NOTE: `ndk_context::initialize_android_context` is already called by `tao`
-// (via `Rust.onCreate`) using a GlobalRef before `run()` starts. Calling it
-// again inside `JNI_OnLoad` causes `ndk_context`'s `assert!(previous.is_none())`
-// to panic and abort (`SIGABRT`) on app launch.
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn clock_state_seqlock_maps_offset_and_skew() {
-        let cs = ClockState::new(1_000_000.0, 1.0002, 50_000.0);
-        let (t0, a, th) = cs.get();
-        assert_eq!(t0, 1_000_000.0);
-        assert!((a - 1.0002).abs() < 1e-12);
-        assert!((th - 50_000.0).abs() < 1e-12);
+    fn hw_latency_filter_rejects_dma_sawtooth_at_startup_and_locks_center() {
+        let mut filter = HwLatencyFilter::new(12_000.0);
+        // True DAC center latency = 13.35 ms, corrupted by a ±0.95 ms DMA interrupt sawtooth
+        let true_center_ms = 13.35;
+        let sawtooth = [
+            12.40, 14.30, 12.45, 14.25, 12.50, 14.20, 12.55, 14.15, 12.40, 14.32, 12.48, 14.22,
+            12.42, 14.28, 12.52, 14.18,
+        ];
 
-        cs.set(0.9999, -12_500.0);
-        let (_, a2, th2) = cs.get();
-        assert!((a2 - 0.9999).abs() < 1e-12);
-        assert!((th2 - -12_500.0).abs() < 1e-12);
+        for (idx, &sample_ms) in sawtooth.iter().enumerate() {
+            let res = filter.update(Some(sample_ms), 192, 48_000);
+            if idx < 15 {
+                assert!(res.is_none());
+            } else {
+                let est_ms = res.unwrap() / 1000.0;
+                assert!(
+                    (est_ms - true_center_ms).abs() < 0.08,
+                    "Trimmed mean deviated too far from center: {est_ms}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn playout_engine_aligns_start_and_tracks_44k1_to_48k_with_clock_skew() {
-        let (tx, rx) = bounded::<AudioPacket>(512);
-        let mut engine = PlayoutEngine::new(rx, 48_000);
-
-        let src_rate = 44_100u32;
-        let frames_per_pkt = 160usize;
-        let base_play_us = 1_000_000u64;
-        let mut next_seq = 0usize;
-
-        let push_until = |until_play_us: u64, next_seq: &mut usize| {
-            loop {
-                let pkt_start_us = base_play_us
-                    + ((*next_seq * frames_per_pkt) as f64 / src_rate as f64 * 1_000_000.0)
-                        .round() as u64;
-                if pkt_start_us > until_play_us {
-                    break;
-                }
-                let mut samples = Vec::with_capacity(frames_per_pkt * 2);
-                for f in 0..frames_per_pkt {
-                    let global_f = *next_seq * frames_per_pkt + f;
-                    let s = (2.0 * std::f64::consts::PI * 440.0 * global_f as f64
-                        / src_rate as f64)
-                        .sin() as f32;
-                    samples.push(s);
-                    samples.push(s);
-                }
-                tx.send(AudioPacket {
-                    sequence_number: *next_seq as u64,
-                    target_play_time: pkt_start_us,
-                    sample_rate: src_rate,
-                    channels: 2,
-                    samples,
-                })
-                .unwrap();
-                *next_seq += 1;
-            }
-        };
-
-        // Pre-buffer 250 ms of packets before start
-        push_until(base_play_us + 250_000, &mut next_seq);
-
-        // Start callback 1.5 ms BEFORE packet 0 (72 silent lead frames at 48 kHz)
-        let mut sim_master_us = (base_play_us as f64) - 1_500.0;
-        let out_frames = 192usize; // 4 ms FastMixer burst
-        let mut first_buf = vec![(0.0f32, 0.0f32); out_frames];
-        engine.render(out_frames, true, sim_master_us, |i, l, r| {
-            first_buf[i] = (l, r);
-        });
-        assert!(engine.started);
-        assert!(first_buf[..72].iter().all(|&(l, r)| l == 0.0 && r == 0.0));
-
-        // Simulate 10 seconds of callbacks with +150 ppm faster phone DAC clock
-        let drift_factor = 1.00015;
-        let step_us = (out_frames as f64 / 48_000.0) * 1_000_000.0 * drift_factor;
-        let mut max_jump = 0.0f32;
-        let mut prev_l = first_buf.last().unwrap().0;
-
-        for _ in 0..2500 {
-            sim_master_us += step_us;
-            push_until(sim_master_us.round() as u64 + 250_000, &mut next_seq);
-            let mut buf = vec![(0.0f32, 0.0f32); out_frames];
-            engine.render(out_frames, true, sim_master_us, |i, l, r| {
-                buf[i] = (l, r);
-            });
-            for &(l, _) in &buf {
-                let jump = (l - prev_l).abs();
-                if jump > max_jump {
-                    max_jump = jump;
-                }
-                prev_l = l;
-            }
+    fn hw_latency_filter_falls_back_cleanly_for_opensl_legacy_devices() {
+        let mut filter = HwLatencyFilter::new(12_000.0);
+        for _ in 0..35 {
+            assert!(filter.update(None, 512, 44_100).is_none());
         }
-
-        // Must stay cleanly locked within ±250 µs despite 44.1k->48k + 150ppm skew,
-        // and smooth with zero hard steps/crackling.
-        assert!(
-            engine.last_err_us.abs() < 250.0,
-            "Sync error too large: {} us",
-            engine.last_err_us
-        );
-        assert!(max_jump < 0.12, "Audio discontinuity jump detected: {}", max_jump);
-    }
-
-    #[test]
-    fn playout_engine_recovers_inline_from_dropped_packet_without_drift() {
-        let (tx, rx) = bounded::<AudioPacket>(128);
-        let mut engine = PlayoutEngine::new(rx, 48_000);
-
-        let src_rate = 48_000u32;
-        let frames_per_pkt = 160usize;
-        let base_play_us = 2_000_000u64;
-
-        for seq in 0..60usize {
-            if seq == 15 {
-                continue; // Drop packet 15 (3.33 ms gap)
-            }
-            let mut samples = Vec::with_capacity(frames_per_pkt * 2);
-            for f in 0..frames_per_pkt {
-                let global_f = seq * frames_per_pkt + f;
-                let s = (2.0 * std::f64::consts::PI * 220.0 * global_f as f64 / src_rate as f64)
-                    .sin() as f32;
-                samples.push(s);
-                samples.push(s);
-            }
-            let pkt_start_us = base_play_us
-                + ((seq * frames_per_pkt) as f64 / src_rate as f64 * 1_000_000.0).round() as u64;
-            tx.send(AudioPacket {
-                sequence_number: seq as u64,
-                target_play_time: pkt_start_us,
-                sample_rate: src_rate,
-                channels: 2,
-                samples,
-            })
-            .unwrap();
-        }
-
-        let mut sim_master_us = base_play_us as f64;
-        for _ in 0..40 {
-            engine.render(192, true, sim_master_us, |_, _, _| {});
-            sim_master_us += 4_000.0;
-        }
-
-        assert!(engine.started);
-        assert!(
-            engine.last_err_us.abs() < 150.0,
-            "Timeline drifted after dropped packet: {} us",
-            engine.last_err_us
-        );
+        let fallback_us = filter.update(None, 512, 44_100).unwrap();
+        assert!((12_000.0..=200_000.0).contains(&fallback_us));
     }
 }
