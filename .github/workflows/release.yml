@@ -1,0 +1,144 @@
+name: Build & Publish AudioSync Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows Hub (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: audio_hub/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Install Hub frontend dependencies & build release
+        working-directory: audio_hub
+        run: |
+          npm ci
+          npm run tauri build -- --bundles nsis
+
+      - name: Stage Windows release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          $nsis = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS setup installer was not produced." }
+          Copy-Item $nsis.FullName "release-artifacts/AudioSync-Hub-Windows-Setup.exe"
+          Copy-Item "target/release/audio_hub.exe" "release-artifacts/AudioSync-Hub-Windows-Portable.exe"
+          Copy-Item "scripts/setup-pc-speaker-sync.ps1" "release-artifacts/setup-pc-speaker-sync.ps1"
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: release-artifacts/*
+
+  build-android:
+    name: Android Node (Universal 4-ABI APK)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: audio_node_mobile/package-lock.json
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Rust toolchain + Android ABI targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Android SDK & NDK 27
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Test shared sync engine
+        run: cargo test -p sync_audio_engine
+
+      - name: Build Universal Release APK
+        working-directory: audio_node_mobile
+        run: |
+          chmod +x src-tauri/gen/android/gradlew
+          npm ci
+          npm run tauri android build -- --apk
+
+      - name: Stage Android release APK
+        run: |
+          mkdir -p release-artifacts
+          cp audio_node_mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk \
+             release-artifacts/AudioSync-Android-Universal.apk
+
+      - name: Upload Android build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: release-artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-artifacts/AudioSync-Hub-Windows-Setup.exe
+            release-artifacts/AudioSync-Hub-Windows-Portable.exe
+            release-artifacts/AudioSync-Android-Universal.apk
+            release-artifacts/setup-pc-speaker-sync.ps1
+            release-artifacts/SHA256SUMS.txt
