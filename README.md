@@ -29,10 +29,10 @@ Unlike simple audio-streaming tools or Bluetooth, every mobile receiver continuo
 | Capability | How AudioSync Delivers It |
 | :--- | :--- |
 | **System-Wide & PC Speaker Sync** | Captures Windows mix via `MMCSS Pro Audio` WASAPI loopback; supports synced local PC speaker render via Virtual Sink + per-app routing |
-| **Adaptive FEC Wire Protocol** | Streams **160-frame** packets with inline `PCM16 + ADPCM4` (`<1,050 B`) or `3x-FEC Compact` (`<600 B`) beneath 1,280 B / 1,472 B MTU |
-| **Adaptive Low-Latency Buffer** | Closed-loop controller adapts lookahead smoothly between **35 ms (USB/5 GHz)**, **75 ms (Balanced)**, and **250 ms (2.4 GHz Party)** |
-| **Sample-Accurate Phase Sync** | Shared `PlayoutEngine` locks playback within **±0.15 ms** using trimmed-mean Oboe DAC warmup + window-centered OLS regression |
-| **2.4 GHz & Hotspot Resilience** | Acquires runtime Android `WIFI_MODE_FULL_LOW_LATENCY`, `PARTIAL_WAKE_LOCK`, DSCP `EF` QoS, and multi-interface / manual Hub IP discovery |
+| **Adaptive FEC Wire Protocol** | Automatically adapts **160-frame** packets between `PCM16 + ADPCM4` (`<1,050 B`) and `3x-FEC Compact` (`<600 B`) beneath 1,280 B / 1,472 B MTU |
+| **Zero-Config Adaptive Buffer** | Closed-loop controller slews lookahead smoothly between **45 ms** and **250 ms** with zero user tuning or timeline step jumps |
+| **Sample-Accurate Phase Sync** | Shared `PlayoutEngine` locks playback within **±0.15 ms** using trimmed-mean Oboe DAC warmup + inverse-RTT² weighted centered OLS |
+| **2.4 GHz & Hotspot Resilience** | Acquires runtime Android `WIFI_MODE_FULL_LOW_LATENCY`, `PARTIAL_WAKE_LOCK`, DSCP `EF` QoS, and automatic multi-interface Wi-Fi/Hotspot/USB discovery |
 | **Unified Shared Engine** | Desktop hub, mobile nodes, and protocol tools share `PlayoutEngine`, `ClockState`, `FecReceiver`, and `codec` in `sync_audio_engine` |
 
 ---
@@ -260,7 +260,7 @@ Every audio datagram is sized carefully for 2.4 GHz Wi-Fi and mobile hotspot rel
 
 - **HiFi Mode (1–2 Nodes):** **160 stereo frames (`3.33 ms`)** in 16-bit PCM (`640 B`) plus an embedded **stateless 4-bit IMA-ADPCM backup of slice `seq - 1` (`165 B`)** = **`< 1,050 bytes`** total, surviving single-packet drops cleanly under even `1,280 B` hotspot/tunnel MTUs.
 - **2.4 GHz / Hotspot Compact 3x-FEC (`≥ 3` Nodes or Loss Detected):** Encodes primary + two previous slices `[N, N-1, N-2]` in `ADPCM4` inside **`< 600 bytes`** per packet, recovering **two consecutive dropped UDP packets** with zero audible click while halving Wi-Fi airtime load.
-- **Closed-Loop Adaptive Lookahead:** Nodes report live underruns, FEC recoveries, and buffer headroom in `SyncPing`; the Hub adapts dynamically across **Ultra-Low (`35–250 ms`)**, **Balanced (`75–250 ms`)**, and **2.4 GHz Party (`180–280 ms`)** profiles.
+- **Closed-Loop Slewed Lookahead:** Nodes report live underruns, FEC recoveries, and buffer headroom in `SyncPing`; the Hub slews lookahead smoothly at `±3 µs` per packet (`45–250 ms`) without timeline step discontinuities.
 
 </details>
 
@@ -268,8 +268,8 @@ Every audio datagram is sized carefully for 2.4 GHz Wi-Fi and mobile hotspot rel
 <summary><strong>📱 Mobile Audio Driver, WifiLock & Universal Discovery</strong></summary>
 
 - **Trimmed-Mean Oboe DAC Calibration (`AAudio` / `OpenSL ES`):** Opens streams via `low-latency-f32` → `low-latency-i16` → `compat-i16` (`PerformanceMode::None`), collects 16 warmup `calculate_latency_millis()` samples to strip AAudio MMAP `~1.9 ms` DMA sawtooth bias before locking phase, and falls back to buffer-based HAL estimates on OpenSL ES.
-- **Android Radio & Wake Hardening:** Acquires `WifiManager.WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY` on API 29+, `WIFI_MODE_FULL_HIGH_PERF` on API 24–28), `MulticastLock`, and `PARTIAL_WAKE_LOCK`, paired with `1 MB` `SO_RCVBUF` and DSCP `EF` (`0xB8`) QoS.
-- **Hotspot, USB Tether & Direct IP Discovery:** Enumerates all non-cellular Android IPv4 interfaces (`wlan`, `ap`, `swlan`, `rndis`, `eth`) to probe subnet broadcasts and `.1` hotspot gateways alongside `255.255.255.255:8080`, plus a Direct Hub IP override when OEM routers block broadcast entirely.
+- **Android Radio & Wake Hardening:** Acquires `WifiManager.WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY` on API 29+, `WIFI_MODE_FULL_HIGH_PERF` on API 24–28), `MulticastLock`, and `PARTIAL_WAKE_LOCK` directly via Android `Context` JNI, paired with `1 MB` `SO_RCVBUF` and DSCP `EF` (`0xB8`) QoS.
+- **Automatic Hotspot, USB Tether & Multi-Interface Discovery:** Enumerates all non-cellular Android IPv4 interfaces (`wlan`, `ap`, `swlan`, `rndis`, `eth`) to probe subnet broadcasts and `.1` hotspot gateways alongside `255.255.255.255:8080` automatically.
 
 </details>
 
@@ -321,9 +321,8 @@ npm run tauri dev
 ```
 
 1. Ensure an audio output device (speakers/headphones) is active in Windows Sound settings, then play audio on your PC.
-2. In **Master Audio Hub**, choose your **Latency Profile** (`Ultra-Low`, `Balanced`, or `2.4GHz Party`), then click **`START AUDIO BROADCAST`**.
-3. *(Optional Exact PC + Phones Sync)* Route music/media apps in **Windows Sound → Volume mixer** into a Virtual Sink (such as *VB-Audio Virtual Cable*), pick that Virtual Sink as **Capture Source**, and select your real speakers under **Synced Local PC Output** so PC speakers and all phones play at exact `0 ms` offset (keeping games/calls instant on your speakers directly).
-4. Status switches to **`Broadcast Engine Initialized and Verified.`** (listening for time sync on **UDP `:8080`** and streaming audio on **UDP `:8081`**).
+2. In **Master Audio Hub**, click **`START AUDIO BROADCAST`**. Everything (buffer adaptation, 3x-FEC compact fallback, and local Virtual-Sink mirroring if installed) runs automatically.
+3. Status switches to **`Broadcast Engine Initialized and Verified.`** (listening for time sync on **UDP `:8080`** and streaming audio on **UDP `:8081`**).
 
 > [!TIP]
 > Ensure PC and Android phone(s) are on the **same Wi-Fi, 5 GHz Mobile Hotspot, or USB-RNDIS tether** (with router AP/client isolation disabled), and allow Windows Firewall access for UDP ports `8080` and `8081`.
@@ -349,9 +348,8 @@ adb shell am start -n com.parth.audionode/.MainActivity
 > [!NOTE]
 > Building the standalone debug APK bundles the UI inside the APK so the phone runs untethered over Wi-Fi and avoids any `localhost:1420` Vite port collision while `audio_hub` is running in dev mode. For faster single-phone builds during personal iteration, pass `--target aarch64`.
 
-1. Leave Hub IP blank for automatic Wi-Fi / Hotspot discovery (or enter one of the **Hub LAN / Hotspot IPs** shown at the top of the Hub UI), then tap **`CONNECT & SYNC`**.
-2. Initial calibration runs for ~1 second (`Calibrating Unicast Sync`), locks onto your PC (`LOCKED TO HUB: <IP>`), and transitions to **`ACTIVE SYNC`** with live FEC/buffer stats.
-3. Optional `±50 ms` **Fine Sync Trim** sliders on both Hub and Node let you null external HDMI/Bluetooth DSP or room-distance offsets cleanly.
+1. Tap **`CONNECT & SYNC`** in the **Audio Node** app.
+2. Initial calibration auto-discovers your PC over Wi-Fi / Hotspot / USB, locks onto the Hub (`LOCKED TO HUB: <IP>`), and transitions to **`ACTIVE SYNC`** with live automatic adaptation.
 
 <details>
 <summary><strong>🧪 Optional: Standalone Local Protocol Test (For Developers)</strong></summary>
