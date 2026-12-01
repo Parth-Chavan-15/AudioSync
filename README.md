@@ -1,18 +1,17 @@
 <div align="center">
 
-<h1><img src="./assets/audiosync-logo.svg" width="44" height="44" align="absmiddle" alt="AudioSync Logo" />&nbsp; AudioSync</h1>
+<h1><img src="./assets/audiosync-logo.svg" width="46" height="46" align="absmiddle" alt="AudioSync Brand Mark" />&nbsp; AudioSync</h1>
 
-<p><strong>Sub-Millisecond Synchronized Multi-Room Audio Streaming over LAN</strong><br/>
-Turn any Windows PC into a wireless audio hub and stream live desktop sound in tight sync to Android devices over Wi-Fi — zero cables, zero Bluetooth lag.</p>
+<p><strong>Turn your Windows PC and Android phones into one perfectly synchronized wireless speaker system.</strong><br/>
+Stream live desktop audio over Wi-Fi, mobile hotspots, or USB tethering with zero cables, zero manual tuning, and zero Bluetooth lag.</p>
 
-![Rust](https://img.shields.io/badge/Rust-2021-C2410C?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)
+![Rust](https://img.shields.io/badge/Rust-Engine-C2410C?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)
 ![Tauri](https://img.shields.io/badge/Tauri-2-0284C7?style=for-the-badge&logo=tauri&logoColor=white&labelColor=0F172A)
-![React](https://img.shields.io/badge/React-19-0F766E?style=for-the-badge&logo=react&logoColor=61DAFB&labelColor=0F172A)
-![TypeScript](https://img.shields.io/badge/TS-5.8-1D4ED8?style=for-the-badge&logo=typescript&logoColor=white&labelColor=0F172A)
-![Windows](https://img.shields.io/badge/Windows-WASAPI-4338CA?style=for-the-badge&logo=windows&logoColor=white&labelColor=0F172A)
-![Android](https://img.shields.io/badge/Android-AAudio-059669?style=for-the-badge&logo=android&logoColor=white&labelColor=0F172A)
+![React](https://img.shields.io/badge/React-UI-0F766E?style=for-the-badge&logo=react&logoColor=61DAFB&labelColor=0F172A)
+![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-4338CA?style=for-the-badge&logo=windows&logoColor=white&labelColor=0F172A)
+![Android](https://img.shields.io/badge/Android-7.0%2B-059669?style=for-the-badge&logo=android&logoColor=white&labelColor=0F172A)
 
-[Overview](#-overview) · [Architecture](#-architecture) · [Flowcharts](#-interactive-flowcharts) · [Deep Dive](#-engineering-deep-dive) · [Project Structure](#-project-structure) · [Quick Start](#-quick-start)
+[Overview](#-overview) · [Architecture](#-architecture) · [How It Works](#-interactive-flowcharts) · [The Math](#-under-the-hood) · [Setup Guide](#-complete-setup-guide) · [Troubleshooting](#-troubleshooting)
 
 </div>
 
@@ -20,50 +19,50 @@ Turn any Windows PC into a wireless audio hub and stream live desktop sound in t
 
 ## ✨ Overview
 
-**AudioSync** is a real-time multi-device audio distribution system built with **Rust** and **Tauri 2**. A **Windows Audio Hub** captures all live system sound (music, movies, games, or browser audio) via shared-mode loopback and streams microsecond-timed audio frames over UDP to one or more **Android Audio Nodes** on the same Wi-Fi network.
+**AudioSync** turns any Windows PC into a wireless master hub that captures whatever is playing on your computer — Spotify, YouTube, movies, or games — and broadcasts it in tight phase alignment to one or more Android phones over your local network.
 
-Unlike simple audio-streaming tools or Bluetooth, every mobile receiver continuously aligns its local clock to the Hub using an **NTP-style handshake paired with Ordinary Least Squares (OLS) linear regression**. This compensates for both **wireless latency** and **hardware clock skew** in real time so every speaker stays locked together.
+Unlike ordinary wireless speakers or Bluetooth, phones do not simply play packets the moment they arrive. Each phone continuously calibrates its hardware clock against the PC, measures its own speaker hardware delay, and smoothly adjusts playback speed in real time — so **every device stays locked together like a single physical speaker**.
 
-### Key Highlights
+### Why AudioSync Stands Out
 
-| Capability | How AudioSync Delivers It |
+| Feature | What It Means for You |
 | :--- | :--- |
-| **System-Wide & PC Speaker Sync** | Captures Windows mix via `MMCSS Pro Audio` WASAPI loopback; supports synced local PC speaker render via Virtual Sink + per-app routing |
-| **Adaptive FEC Wire Protocol** | Automatically adapts **160-frame** packets between `PCM16 + ADPCM4` (`<1,050 B`) and `3x-FEC Compact` (`<600 B`) beneath 1,280 B / 1,472 B MTU |
-| **Zero-Config Adaptive Buffer** | Closed-loop controller slews lookahead smoothly between **45 ms** and **250 ms** with zero user tuning or timeline step jumps |
-| **Sample-Accurate Phase Sync** | Shared `PlayoutEngine` locks playback within **±0.15 ms** using trimmed-mean Oboe DAC warmup + inverse-RTT² weighted centered OLS |
-| **2.4 GHz & Hotspot Resilience** | Acquires runtime Android `WIFI_MODE_FULL_LOW_LATENCY`, `PARTIAL_WAKE_LOCK`, DSCP `EF` QoS, and automatic multi-interface Wi-Fi/Hotspot/USB discovery |
-| **Unified Shared Engine** | Desktop hub, mobile nodes, and protocol tools share `PlayoutEngine`, `ClockState`, `FecReceiver`, and `codec` in `sync_audio_engine` |
+| **Zero-Config Automatic Sync** | Click one button on your PC and one button on your phone — discovery, latency tuning, and recovery happen automatically. |
+| **Glitch-Free on 2.4 GHz & Hotspots** | Automatically embeds lightweight backup audio inside every packet so dropped Wi-Fi frames heal silently with zero crackling. |
+| **Tight Multi-Speaker Alignment** | Continuously measures hardware speaker delay and crystal clock drift so phones stay locked within roughly a fraction of a millisecond. |
+| **PC Speakers Can Join Too** | Includes an optional one-script virtual audio setup so your Windows speakers play in lockstep right alongside your phones. |
+| **Works on Almost Any Android Phone** | Supports Android 7.0+ across all processor types, waking low-latency Wi-Fi radios and switching seamlessly across audio drivers. |
+| **Self-Healing Capture** | Recovers automatically across silent pauses, switching headphones/speakers, or changing network conditions. |
 
 ---
 
 ## 🏗️ Architecture
 
-AudioSync splits responsibilities cleanly into three modules: a **Windows Hub** that captures audio and serves master time, an **Android Node** that synchronizes its clock and schedules playback, and a **Shared Protocol Engine** that keeps packet framing identical across both.
+AudioSync splits the job cleanly into a **Windows Hub** (captures desktop sound and serves master clock time), a **Shared Core** (packet framing, error recovery, and clock alignment), and one or more **Android Nodes** (listen, heal dropped packets, and play in sync).
 
 ```mermaid
 flowchart LR
     subgraph HUB["🖥️ Windows Audio Hub"]
         direction TB
-        CAP["Audio Loopback<br/>32-Bit → Stereo"]
-        SEND["Pacer & Sender<br/>160 Frames · +250 ms"]
-        TSRV["Time Server<br/>UDP Port :8080"]
+        CAP["Desktop Capture<br/>Live System Sound"]
+        SEND["Adaptive Broadcaster<br/>Auto Buffer & Backup Slices"]
+        TSRV["Clock Responder<br/>Port 8080"]
         CAP --> SEND
     end
 
-    ENGINE["📦 Shared Engine<br/>Common Wire Format"]
+    ENGINE["📦 Shared Engine<br/>Framing, Recovery & Sync"]
 
     subgraph NODE["📱 Android Audio Node"]
         direction TB
-        BUF["Network & Buffer<br/>Port :8081 · Sorted"]
-        OUT["🔊 Audio Output<br/>Lock-Free Speakers"]
-        SYNC["Clock Sync & OLS<br/>Discovery → Unicast"]
+        BUF["Receiver & Healer<br/>Port 8081 · Ordered Queue"]
+        OUT["🔊 Synchronized Speakers<br/>Hardware-Delay Aware"]
+        SYNC["Clock Calibrator<br/>Auto Discovery → Unicast"]
         BUF --> OUT
         SYNC -. "Calibration" .-> OUT
     end
 
-    SEND -- "Audio :8081" --> BUF
-    TSRV <-- "Sync :8080" --> SYNC
+    SEND -- "Audio Stream" --> BUF
+    TSRV <-- "Clock Pings" --> SYNC
     HUB -.-> ENGINE
     ENGINE -.-> NODE
 
@@ -83,30 +82,30 @@ flowchart LR
 
 ## 📊 Interactive Flowcharts
 
-Click any section below to expand its detailed system flow.
+Click any section below to expand the step-by-step flow.
 
 <details>
-<summary><strong>1. End-to-End Audio Streaming Pipeline (Hub → Mobile Speakers)</strong></summary>
+<summary><strong>1. End-to-End Audio Streaming Pipeline (PC → Phones)</strong></summary>
 
 ```mermaid
 flowchart LR
-    subgraph HUB_PIPE["🖥️ Hub Processing Stages"]
+    subgraph HUB_PIPE["🖥️ On Your PC"]
         direction TB
-        SRC["🎵 Desktop Audio<br/>Windows Mix"]
-        PROD["Capture Thread<br/>Event Loopback"]
-        CONS["Pacing Thread<br/>160-Frame Packets"]
+        SRC["🎵 Any App Sound<br/>Spotify, Browser, Media"]
+        PROD["Real-Time Capture<br/>System Audio Tap"]
+        CONS["Adaptive Pacer<br/>Small Sub-MTU Packets"]
         SRC --> PROD --> CONS
     end
 
-    subgraph NODE_PIPE["📱 Mobile Processing Stages"]
+    subgraph NODE_PIPE["📱 On Each Phone"]
         direction TB
-        NET["UDP Listener<br/>Port :8081"]
-        MGR["Buffer Manager<br/>Time-Ordered Queue"]
-        DAC["🔊 Output Callback<br/>Monotonic Clock"]
+        NET["Network Listener<br/>Packet Recovery"]
+        MGR["Ordered Queue<br/>Future Playback Slots"]
+        DAC["🔊 Speaker Output<br/>Phase-Locked Playback"]
         NET --> MGR --> DAC
     end
 
-    HUB_PIPE -- "Unicast UDP<br/>~1 KB on :8081" --> NODE_PIPE
+    HUB_PIPE -- "Direct Wi-Fi / Hotspot<br/>Zero Fragmentation" --> NODE_PIPE
 
     style HUB_PIPE fill:#F43F5E,fill-opacity:0.12,stroke:#F43F5E,stroke-width:2px
     style NODE_PIPE fill:#14B8A6,fill-opacity:0.12,stroke:#14B8A6,stroke-width:2px
@@ -122,28 +121,28 @@ flowchart LR
 </details>
 
 <details>
-<summary><strong>2. Clock Discovery, OLS Regression & Keepalive Sequence</strong></summary>
+<summary><strong>2. Automatic Clock Discovery & Drift Lock Sequence</strong></summary>
 
 ```mermaid
 sequenceDiagram
-    participant M as 📱 Mobile Node
-    participant H as 🖥️ Windows Hub
-    participant UI as 📊 Dashboards
+    participant M as 📱 Phone App
+    participant H as 🖥️ PC Hub
+    participant UI as 📊 Live Status
 
     rect rgba(59, 130, 246, 0.12)
-        Note over M,UI: Phase 1 — Discovery → Unicast Calibration (45 Pings @ 12 ms)
-        M->>H: Broadcast Ping → Discover Hub IP
-        H->>UI: Show Node IP Active
-        H-->>M: Unicast Pongs (switch remaining pings to unicast)
-        M->>UI: ≥ 8 Replies (Best 30% RTT) → "LOCKED TO HUB"
+        Note over M,UI: Step 1 — Automatic Discovery & Initial Lock (~1 Second)
+        M->>H: Multi-Interface LAN / Hotspot Probe
+        H->>UI: Show Connected Phone IP
+        H-->>M: Direct Replies (Lock Hub Address)
+        M->>UI: Best Low-Latency Replies → "LOCKED TO HUB"
     end
 
     rect rgba(16, 185, 129, 0.12)
-        Note over M,UI: Phase 2 — Unicast Drift Sync (Every 350 ms)
-        loop While Connected
-            M->>H: Unicast Ping → Hub IP
-            H-->>M: Unicast Pong (reject Wi-Fi RTT spikes)
-            M->>UI: 80-Pt Lowest-50% OLS → "ACTIVE SYNC"
+        Note over M,UI: Step 2 — Continuous Background Calibration
+        loop Every 350 ms While Playing
+            M->>H: Sync Ping + Buffer Health Feedback
+            H-->>M: Timestamped Reply + Target Buffer
+            M->>UI: Weighted Clock Fit → "ACTIVE SYNC"
         end
     end
 ```
@@ -151,30 +150,30 @@ sequenceDiagram
 </details>
 
 <details>
-<summary><strong>3. Hub Audio Capture & Self-Healing Recovery Lifecycle</strong></summary>
+<summary><strong>3. PC Capture & Automatic Recovery Loop</strong></summary>
 
 ```mermaid
 flowchart LR
-    subgraph SETUP["🔧 Setup & Recovery"]
+    subgraph SETUP["🔧 Auto Setup & Recovery"]
         direction TB
         START(["Start Broadcast"])
-        OUTER["Open Playback Device<br/>Verify 32-Bit Float"]
-        WAIT["Sleep 500 ms<br/>Retry Device"]
+        OUTER["Attach to Active<br/>Windows Audio Device"]
+        WAIT["Brief Pause<br/>Retry Cleanly"]
         START --> OUTER
-        OUTER -- "Busy" --> WAIT --> OUTER
+        OUTER -- "Switching Device" --> WAIT --> OUTER
     end
 
-    subgraph CAPTURE["🎙️ Capture Loop"]
+    subgraph CAPTURE["🎙️ Continuous Stream"]
         direction TB
-        INNER["Event Capture Loop<br/>100 ms Timeout"]
-        PCM["Forward Live PCM<br/>Send to Pacer"]
-        ZERO["Send Zero Buffer<br/>Keep Timeline"]
-        INNER -- "Live Audio" --> PCM
-        INNER -- "Silent" --> ZERO
+        INNER["Wait for Next<br/>Audio Frame Batch"]
+        PCM["Package Live Audio<br/>with Backup Slices"]
+        ZERO["Stream Silence<br/>Keep Clocks Aligned"]
+        INNER -- "Sound Active" --> PCM
+        INNER -- "Paused / Quiet" --> ZERO
     end
 
-    SETUP -- "Stream Ready" --> CAPTURE
-    CAPTURE -- "Device Error / Swap<br/>200 ms Reset" --> SETUP
+    SETUP -- "Ready" --> CAPTURE
+    CAPTURE -- "Headphones Unplugged<br/>Auto Rebind" --> SETUP
 
     style SETUP fill:#3B82F6,fill-opacity:0.12,stroke:#3B82F6,stroke-width:2px
     style CAPTURE fill:#10B981,fill-opacity:0.12,stroke:#10B981,stroke-width:2px
@@ -190,31 +189,31 @@ flowchart LR
 </details>
 
 <details>
-<summary><strong>4. Mobile Real-Time Playback Decision Tree</strong></summary>
+<summary><strong>4. Mobile Playback Alignment Decision Tree</strong></summary>
 
 ```mermaid
 flowchart LR
-    subgraph GATE["🔒 Connection & Clock Gate"]
+    subgraph GATE["🔒 Connection Check"]
         direction TB
-        WAKE(["Audio Callback<br/>Triggered"])
+        WAKE(["Speaker Hardware<br/>Requests Samples"])
         CONN{"Connected<br/>to Hub?"}
-        MUTE_A["Output Silence<br/>Idle Mode"]
+        MUTE_A["Stay Quiet<br/>Idle Mode"]
         WAKE --> CONN
         CONN -- "No" --> MUTE_A
     end
 
-    subgraph PLAYBACK["🎚️ Speaker-Synced Resampler"]
+    subgraph PLAYBACK["🎚️ Phase-Locked Output"]
         direction TB
-        CHK["Compare Speaker Clock<br/>(+ HW DAC Latency)"]
-        DROP["Fade & Re-Lock<br/>Offset Over 35 ms"]
-        MUTE_B["Inline Gap Silence<br/>Preserve Timeline"]
-        PLAY["🔊 Resample & Feed DAC<br/>±150 µs Phase Lock"]
-        CHK -- "Large Offset" --> DROP
-        CHK -- "Drop Gap" --> MUTE_B
-        CHK -- "Locked" --> PLAY
+        CHK["Compare Audio Timestamp<br/>vs Physical Speaker Clock"]
+        DROP["Smooth Fade Out<br/>& Clean Re-Lock"]
+        MUTE_B["Fill Short Drop<br/>Preserve Timeline"]
+        PLAY["🔊 Resample Smoothly<br/>Sub-Millisecond Lock"]
+        CHK -- "Big Jump" --> DROP
+        CHK -- "Short Gap" --> MUTE_B
+        CHK -- "Aligned" --> PLAY
     end
 
-    GATE -- "Yes · Drain<br/>Ready Queue" --> PLAYBACK
+    GATE -- "Yes · Play Next<br/>Scheduled Chunk" --> PLAYBACK
 
     style GATE fill:#8B5CF6,fill-opacity:0.12,stroke:#8B5CF6,stroke-width:2px
     style PLAYBACK fill:#F59E0B,fill-opacity:0.12,stroke:#F59E0B,stroke-width:2px
@@ -232,44 +231,38 @@ flowchart LR
 
 ---
 
-## 🔬 Engineering Deep Dive
+## 🔬 Under the Hood
 
 <details>
-<summary><strong>⏱️ Time Synchronization Math (NTP + OLS Linear Regression)</strong></summary>
+<summary><strong>⏱️ How Two Devices Agree on the Exact Same Microsecond</strong></summary>
 
-Each ping–pong exchange measures four microsecond timestamps — mobile send ($t_1$), hub receive ($t_2$), hub send ($t_3$), and mobile receive ($t_4$) — to isolate true round-trip delay and clock offset:
+Every sync exchange records four microsecond timestamps — phone send ($t_1$), PC receive ($t_2$), PC send ($t_3$), and phone receive ($t_4$) — to separate network travel time from true clock difference:
 
-$$\text{RTT} = (t_4 - t_1) - (t_3 - t_2)$$
+$$\text{Round-Trip Delay} = (t_4 - t_1) - (t_3 - t_2)$$
 
-$$\text{Offset} = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
+$$\text{Clock Offset} = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
 
-During ongoing playback, the mobile node maintains an **80-sample rolling window** (~28 seconds of unicast history), rejects Wi-Fi latency spikes dynamically against the rolling minimum RTT, and solves an **Ordinary Least Squares** linear fit over the **lowest-RTT 50%** of samples:
-
-$$\text{Master Time} = \text{Local Time} + \theta + (\alpha - 1) \cdot (\text{Local Time} - t_0)$$
-
-- **Clock Skew ($\alpha$):** Compensates for crystal oscillator speed differences between PC and phone hardware (held at $1.0$ until the clean window spans $\ge 25\text{ s}$ and $\ge 20$ samples to prevent early slope spikes, then clamped to $\pm 300\text{ ppm}$).
-- **Base Offset ($\theta$):** Damped microsecond baseline alignment between both devices (`0.08` smoothing factor).
-- **Lock-Free Updates:** Computed calibration parameters are published atomically via seqlock so the real-time audio callback never stalls waiting on a mutex.
+1. **Ignoring Congested Spikes:** Wi-Fi bursts slow down random packets, so the phone rejects inflated round-trip spikes, picks the fastest replies, and weights the cleanest sub-millisecond pings highest.
+2. **Matching Crystal Speed:** Because a phone crystal oscillator runs slightly faster or slower than a PC crystal, AudioSync estimates relative clock drift over a sliding ~28-second window once enough span is gathered, centering the calculation on the active window so multi-hour sessions never drift.
+3. **Micro-Resampling:** Rather than jumping or skipping audio samples (which creates clicks), the phone nudges its playback speed gently by fractions of a percent — imperceptible to the human ear — to stay locked to the exact speaker output time.
 
 </details>
 
 <details>
-<summary><strong>📦 Adaptive Dual-Mode FEC & Sub-MTU Packet Design</strong></summary>
+<summary><strong>📦 Built for 2.4 GHz Wi-Fi & Mobile Hotspots</strong></summary>
 
-Every audio datagram is sized carefully for 2.4 GHz Wi-Fi and mobile hotspot reliability:
-
-- **HiFi Mode (1–2 Nodes):** **160 stereo frames (`3.33 ms`)** in 16-bit PCM (`640 B`) plus an embedded **stateless 4-bit IMA-ADPCM backup of slice `seq - 1` (`165 B`)** = **`< 1,050 bytes`** total, surviving single-packet drops cleanly under even `1,280 B` hotspot/tunnel MTUs.
-- **2.4 GHz / Hotspot Compact 3x-FEC (`≥ 3` Nodes or Loss Detected):** Encodes primary + two previous slices `[N, N-1, N-2]` in `ADPCM4` inside **`< 600 bytes`** per packet, recovering **two consecutive dropped UDP packets** with zero audible click while halving Wi-Fi airtime load.
-- **Closed-Loop Slewed Lookahead:** Nodes report live underruns, FEC recoveries, and buffer headroom in `SyncPing`; the Hub slews lookahead smoothly at `±3 µs` per packet (`45–250 ms`) without timeline step discontinuities.
+- **Zero Packet Splitting:** Each datagram stays compact (~600–1,050 bytes) so even restrictive mobile hotspots, VPNs, and 2.4 GHz routers never split packets into fragile fragments.
+- **Automatic Drop Healing:** Every audio packet quietly carries compressed backups of the preceding audio slice (upgrading automatically to double-backup mode when 3+ devices connect or packet loss appears), healing lost wireless packets before your ears hear a click.
+- **Smooth Self-Adjusting Buffer:** Based on live feedback from connected phones, the Hub smoothly glides lookahead headroom between **45 ms** (clean 5 GHz / USB links) and **250 ms** (busy 2.4 GHz hotspots) a few microseconds at a time so audio pitch never warbles.
 
 </details>
 
 <details>
-<summary><strong>📱 Mobile Audio Driver, WifiLock & Universal Discovery</strong></summary>
+<summary><strong>📱 Universal Android Support & Hardware Delay Compensation</strong></summary>
 
-- **Trimmed-Mean Oboe DAC Calibration (`AAudio` / `OpenSL ES`):** Opens streams via `low-latency-f32` → `low-latency-i16` → `compat-i16` (`PerformanceMode::None`), collects 16 warmup `calculate_latency_millis()` samples to strip AAudio MMAP `~1.9 ms` DMA sawtooth bias before locking phase, and falls back to buffer-based HAL estimates on OpenSL ES.
-- **Android Radio & Wake Hardening:** Acquires `WifiManager.WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY` on API 29+, `WIFI_MODE_FULL_HIGH_PERF` on API 24–28), `MulticastLock`, and `PARTIAL_WAKE_LOCK` directly via Android `Context` JNI, paired with `1 MB` `SO_RCVBUF` and DSCP `EF` (`0xB8`) QoS.
-- **Automatic Hotspot, USB Tether & Multi-Interface Discovery:** Enumerates all non-cellular Android IPv4 interfaces (`wlan`, `ap`, `swlan`, `rndis`, `eth`) to probe subnet broadcasts and `.1` hotspot gateways alongside `255.255.255.255:8080` automatically.
+- **True Speaker Cone Timing:** Different phones have different internal audio chip delays (~12 ms to ~150+ ms). AudioSync measures each device's live hardware pipeline latency during startup, averages out hardware interrupt jitter, and compensates automatically so cheap and flagship phones hit the beat together.
+- **Radio & Background Protection:** While connected, the phone app holds a low-latency Wi-Fi wake lock and background CPU wake lock so routers and battery savers do not stall audio packets when the screen turns off.
+- **Multi-Network Discovery:** Automatically scans Wi-Fi, mobile hotspot bridges, and USB tethering adapters without needing manual IP configuration.
 
 </details>
 
@@ -278,156 +271,168 @@ Every audio datagram is sized carefully for 2.4 GHz Wi-Fi and mobile hotspot rel
 ## 📂 Project Structure
 
 ```text
-AudioSync/                        # Unified Cargo workspace root
-├── audio_hub/                    # Windows Desktop Hub (Tauri 2 + React + WASAPI)
-│   ├── src/                      # Zero-config Hub UI (broadcast toggle & live node list)
-│   └── src-tauri/                # MMCSS WASAPI capture/local render, FEC pacer & time server
-│
-├── audio_node_mobile/            # Android Mobile Node (Tauri 2 + React + Oboe)
-│   ├── src/                      # Mobile UI (connect toggle & live sync telemetry)
-│   └── src-tauri/                # Context JNI WifiLock/discovery, RTT² OLS, FEC & Oboe output
-│
-├── sync_audio_engine/            # Shared sync core crate & CLI protocol test binaries
-│   └── src/                      # protocol.rs, clock.rs, codec.rs, fec.rs, playout.rs, net.rs
-│
-└── scripts/                      # Helper setup scripts
-    └── setup-pc-speaker-sync.ps1 # Fetches open-source MIT Virtual Audio Driver for PC speaker sync
+AudioSync/                        # Main workspace
+├── audio_hub/                    # Windows Desktop Hub (captures PC audio & hosts clock server)
+├── audio_node_mobile/            # Android Mobile App (discovers Hub, syncs clock & plays audio)
+├── sync_audio_engine/            # Shared audio framing, packet recovery & synchronization core
+├── scripts/                      # Windows setup helper for optional PC speaker mirroring
+└── assets/                       # Project branding assets
 ```
 
 ---
 
-## 🚀 Complete Setup & Quick Start
+## 🚀 Complete Setup Guide
 
-Everything below assumes a **fresh Windows 10/11 PC** and **any Android phone (Android 7.0 / API 24 or newer)**.
+Follow every step below from top to bottom on a **Windows 10/11 PC** and **any Android phone (Android 7.0 or newer)**. Nothing is assumed pre-configured.
 
-### Prerequisites
+### Before You Start: Install These Free Tools on Windows
 
-| Requirement | Windows Hub | Android Node | Quick Verify Command |
-| :--- | :---: | :---: | :--- |
-| **Rust Toolchain** (`rustup`, stable, MSVC toolchain on Windows) | ✅ | ✅ | `rustc --version` |
-| **Visual Studio Build Tools 2022** ("Desktop development with C++") | ✅ | ✅ | Required by Rust MSVC linker |
-| **WebView2 Runtime** (pre-installed on Windows 11 / Edge on Win 10) | ✅ | — | Included on Windows 11 |
-| **Node.js (≥ 18) & `npm`** | ✅ | ✅ | `node -v && npm -v` |
-| **Java JDK 17** | — | ✅ | `java -version` |
-| **Android Studio / SDK (API 35) + NDK (`27.x`) + Platform-Tools** | — | ✅ | `adb version` |
-| **Android Rust Targets** (all 4 ABIs for universal APK) | — | ✅ | `rustup target list --installed` |
+Install the following prerequisites once and verify each in PowerShell:
 
-#### One-Time Rust & Cargo Setup
+1. **Git:** [git-scm.com](https://git-scm.com/)
+2. **Visual Studio Build Tools 2022:** Download from [visualstudio.microsoft.com/visual-cpp-build-tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and check **"Desktop development with C++"**.
+3. **Rust Toolchain:** Install from [rustup.rs](https://rustup.rs/), then verify:
+   ```powershell
+   rustc --version
+   ```
+4. **Node.js (v18 or newer):** Install the LTS release from [nodejs.org](https://nodejs.org/), then verify:
+   ```powershell
+   node -v
+   npm -v
+   ```
+5. **Java JDK 17:** Install Microsoft Build of OpenJDK 17 or Eclipse Temurin 17, then verify:
+   ```powershell
+   java -version
+   ```
+6. **Android Studio (only needed for SDK/NDK/ADB):** Install [Android Studio](https://developer.android.com/studio), open **SDK Manager → SDK Tools**, and install:
+   - **Android SDK Platform 35** (under *SDK Platforms*)
+   - **Android SDK Build-Tools**
+   - **Android SDK Platform-Tools** (`adb`)
+   - **NDK (Side by side)** — version **`27.0.12077973`** (or any `27.x`)
+
+---
+
+### Step 1 — Clone the Repository & Add Android Targets
+
+Open PowerShell and run:
 
 ```powershell
-# Clone the repository and enter the workspace root
 git clone https://github.com/Parth-Chavan-15/AudioSync.git
 cd AudioSync
 
-# Install all 4 Android compilation targets so the APK works on every phone/tablet/emulator
+# Add Android CPU targets so the built APK runs on every Android phone & tablet
 rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+```
+
+Verify all targets are installed:
+```powershell
+rustup target list --installed
 ```
 
 ---
 
-### 1️⃣ Choose Your Audio Mode on Windows
+### Step 2 — Choose How You Want Your Speakers Setup
 
 > [!IMPORTANT]
-> Windows WASAPI loopback captures audio playing out of Windows' **default playback device** at capture time (`t ≈ 0`), while mobile speakers buffer `45–250 ms` ahead (`t + buffer`) to stay immune to Wi-Fi burst jitter.
-> Choose **Option A** (fastest zero-extra-setup for mobile speakers) or **Option B** (exact `0 ms` lockstep across both **PC speakers + all phones**).
+> Because mobile speakers buffer a tiny amount ahead (`45–250 ms`) to survive Wi-Fi interference while Windows plays local speakers immediately, pick **one** of these two ways to listen:
 
-#### Option A — Phones-Only Wireless Speaker Array (Zero Extra Drivers)
-1. Plug dummy headphones into your PC or turn the **physical volume knob on your PC speakers down**.
-2. **Do NOT use Windows software Mute (`0%` speaker icon):** muting in Windows silences WASAPI loopback capture too.
-3. Play any music, YouTube, or audio app normally.
+#### Option A — Wireless Phone Speakers Only *(Fastest, Zero Extra Software)*
+1. Play any music, YouTube, or audio app on your PC.
+2. Turn your PC speakers down using their **physical volume knob** (or plug in dummy headphones).
+3. **Do NOT click Mute in Windows** — Windows software mute silences desktop audio capture as well.
 
-#### Option B — Synced PC Speakers + Phones Together (`0 ms` PC Offset)
-To let your PC speakers play silently until the exact scheduled microsecond that phones emit sound:
-1. From the `AudioSync/` repo root, run the included open-source helper script:
+#### Option B — Synced PC Speakers + Phones Together (`0 ms` Offset) *(Optional, Built-In Helper)*
+Want your PC's own speakers to play in perfect time alongside your phones?
+1. From the `AudioSync` folder, run our helper script in PowerShell:
    ```powershell
-   .\scripts\setup-pc-speaker-sync.ps1
+   powershell -ExecutionPolicy Bypass -File .\scripts\setup-pc-speaker-sync.ps1
    ```
-   - This fetches the latest **MIT-licensed, SignPath-signed** release of [VirtualDrivers/Virtual-Audio-Driver](https://github.com/VirtualDrivers/Virtual-Audio-Driver) into `%LOCALAPPDATA%\AudioSync\VirtualAudioDriver`, opens the folder, and launches the Windows **Add Hardware Wizard** (`hdwwiz.exe`).
-   - Follow the wizard: **Next** → **Install hardware manually (Advanced)** → **Sound, video and game controllers** → **Have Disk...** → select `VirtualAudioDriver.inf` → finish install.
-   *(Alternative: you may also use *VB-Audio Virtual Cable*; Hub automatically recognizes endpoints containing `Virtual`, `Cable`, `Voicemeeter`, or `VAD`.)*
-2. Set the newly installed **Virtual Audio Speaker** as your **Windows Default Output Device** (*Settings → System → Sound*).
-3. **Zero-Lag Tip for Games & Calls:** Leave the Virtual Speaker as Windows Default so Chrome/Spotify/media sync across **PC + all phones**, and in **Windows Settings → System → Sound → Volume mixer**, explicitly pin competitive games or Discord/Zoom to your real physical Speakers/Headset so interactive audio stays at `~10 ms` local latency.
-4. When you start broadcasting, `audio_hub` automatically detects that Windows default output is virtual and mirrors delayed, phase-locked audio out to your physical PC speakers at `0 ms` offset alongside every phone!
+2. This downloads the official open-source (MIT-licensed) **Virtual Audio Driver**, extracts it, and opens the Windows **Add Hardware Wizard** automatically. In the wizard:
+   - Click **Next** → choose **"Install the hardware that I manually select from a list (Advanced)"** → **Next**
+   - Select **"Sound, video and game controllers"** → **Next** → **Have Disk...**
+   - Browse to the folder opened by the script, select the `.inf` driver file, and finish installation.
+3. Open **Windows Settings → System → Sound** and set the new **Virtual Audio Speaker** as your **Default Output Device**.
+4. *(Optional Pro Tip for Gamers)* Leave the Virtual Speaker as Windows Default so music/browsers sync across PC + phones, and open **Windows Settings → System → Sound → Volume mixer** to pin competitive games or voice calls directly to your physical speakers/headset for zero-delay gaming.
+
+When you start broadcasting, AudioSync detects the virtual speaker automatically and plays delayed, perfectly matched audio back through your physical PC speakers at the exact same moment as your phones.
 
 ---
 
-### 2️⃣ Build & Launch the Windows Hub
+### Step 3 — Build & Launch the Windows Hub
 
-#### Option 1 — Run in Development Mode
+#### Quick Run (Development Mode)
 ```powershell
 cd audio_hub
 npm install
 npm run tauri dev
 ```
 
-#### Option 2 — Build Standalone Windows Binary (`audio_hub.exe`)
+#### Or Build Standalone `audio_hub.exe`
 ```powershell
 cd audio_hub
 npm install
 npm run tauri build -- --no-bundle
 ```
-Run the compiled standalone executable at `target\release\audio_hub.exe`.
+Your standalone app is created at `target\release\audio_hub.exe` inside the repository root.
 
-1. Ensure music or desktop audio is playing.
-2. Click **`START AUDIO BROADCAST`**. Status updates to **`Broadcast Engine Initialized and Verified.`** (listening on **UDP `:8080`** for time sync and streaming audio on **UDP `:8081`**).
+1. Make sure audio is playing (or ready to play) on your PC.
+2. Click **`START AUDIO BROADCAST`**. Status turns green: **`Broadcast Engine Initialized and Verified.`**.
 
 > [!WARNING]
-> **Windows Firewall & Network Rules (Critical for New Setups):**
-> 1. Ensure PC and phone(s) are on the **same Wi-Fi router, 5 GHz Mobile Hotspot, or USB-RNDIS tether** with **AP/Client Isolation disabled**.
-> 2. When prompted by Windows Firewall, allow `audio_hub` / `node` on **BOTH Private and Public networks** (Windows automatically marks Mobile Hotspots and some routers as **Public** networks!). If you skipped the prompt, allow inbound UDP ports `8080` and `8081` for all profiles in **Windows Defender Firewall**.
+> **Check Windows Firewall (Most Common First-Time Issue):**
+> - Put your PC and phone(s) on the **same Wi-Fi or Mobile Hotspot**.
+> - When Windows Defender Firewall pops up, check **BOTH Private networks AND Public networks** (Windows marks Mobile Hotspots as **Public** networks by default!).
+> - If you already dismissed the prompt, open **Windows Defender Firewall → Allow an app through firewall** and enable both **Private** and **Public** boxes for `audio_hub` (or allow inbound UDP ports `8080` and `8081`).
 
 ---
 
-### 3️⃣ Build & Install on Any Android Device (API 24+)
+### Step 4 — Build & Install the Android App on Your Phone(s)
 
-1. Enable **Developer Options → USB Debugging** on your Android phone (or skip USB debugging and copy the built `.apk` file onto any phone directly).
-2. In PowerShell, point `ANDROID_HOME` and `NDK_HOME` to your Android SDK and NDK `27.x` paths (omit if already set in System Environment Variables):
+1. On your Android phone, open **Settings → About phone**, tap **Build number** 7 times to enable **Developer options**, then turn on **USB debugging** and plug your phone into your PC via USB (tap **Always allow** on the phone prompt).
+   - *No USB cable?* After Step 4 creates the `.apk` file once, you can copy that `.apk` file to any Android phone over Bluetooth/Drive/USB and tap to install directly.
+2. In PowerShell (adjust your NDK version number if different from `27.0.12077973`):
 
 ```powershell
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
-# Replace <ndk-version> with your installed NDK folder, e.g. 27.0.12077973
 $env:NDK_HOME = "$env:ANDROID_HOME\ndk\27.0.12077973"
 $env:PATH = "$env:ANDROID_HOME\platform-tools;$env:PATH"
 
 cd audio_node_mobile
 npm install
 
-# Builds a universal 4-ABI APK (arm64-v8a, armeabi-v7a, x86, x86_64) for any Android device:
+# Builds a universal APK supporting every Android phone & tablet
 npm run tauri android build -- --apk --debug
 
-# Install over USB onto any connected phone (repeat for phone #2, #3, etc. — or copy the APK file directly):
+# Install onto the plugged-in phone and launch it
 adb install -r "src-tauri\gen\android\app\build\outputs\apk\universal\debug\app-universal-debug.apk"
 adb shell am start -n com.parth.audionode/.MainActivity
 ```
 
-> [!NOTE]
-> Building with `tauri android build -- --apk --debug` bundles the web assets right inside the APK so phones run completely untethered over Wi-Fi/Hotspots with no `localhost:1420` dev-server conflicts. For single-phone dev iteration, pass `--target aarch64` for faster builds.
-
-3. Open **Audio Node** on every phone on the network and tap **`CONNECT & SYNC`**.
-4. Wait ~1–2 seconds for `Auto-Discovering Hub...` → `LOCKED TO HUB: <IP>` → **`ACTIVE SYNC`** (and let playback run ~25–30 seconds so long-window crystal skew calibration settles completely).
-5. Place multiple phones side-by-side: they lock together automatically, adapting buffer depth (`45–250 ms`) and `Auto 3x-FEC Compact` (`≥ 3` nodes or loss) without manual sliders.
+3. Tap **`CONNECT & SYNC`** on each phone.
+4. Wait ~1 second for **`ACTIVE SYNC`** (and let music play ~25–30 seconds so long-window clock drift locks in completely). Your phone IP appears as **`● SYNCED`** on the Windows Hub.
 
 ---
 
-### 4️⃣ Troubleshooting
+## 🛠️ Troubleshooting
 
-| Symptom | Cause & Instant Fix |
+| What You See | Why It Happens & How to Fix It |
 | :--- | :--- |
-| **`Hub not found on Wi-Fi / Hotspot`** | Allow `audio_hub.exe` UDP ports `8080` & `8081` on **both Private & Public** Windows Firewall profiles; ensure phones are not on Guest Wi-Fi / AP Client Isolation. |
-| **Connected & Synced, but zero sound** | Check Windows output is not muted at 0% / software-muted (use hardware speaker volume down for Phones-Only mode, or Option B Virtual Sink for synced PC speakers). |
-| **PC speakers play slightly ahead of phones** | Enable **Option B** (`.\scripts\setup-pc-speaker-sync.ps1`) and set the Virtual Speaker as Windows Default Output so `audio_hub` delays PC speakers identically to phones. |
-| **Occasional crackle on 2.4 GHz or 3+ phones** | Wait ~15 s for `AdaptiveController` + `Auto 3x-FEC Compact` to settle (`Auto Buffer` slews cleanly up toward stability without drops), or switch PC to a 5 GHz Mobile Hotspot. |
+| **"Hub not found on Wi-Fi / Hotspot"** | Windows Firewall blocked incoming pings on **Public** (Hotspot) or **Private** network, or router **AP/Client Isolation** is enabled (common on campus/office Wi-Fi — test on a home router or phone hotspot instead). |
+| **Connected & Synced, but no audio plays** | Windows volume is muted (`0%`) instead of lowered physically on PC speakers, or an unused output device is active in Windows Sound settings. |
+| **PC speakers play slightly ahead of phones** | You are running in Phones-Only mode while PC speakers are turned up. Turn PC speaker knob down, or complete **Step 2 → Option B** to sync PC speakers too. |
+| **Occasional pop or crackle on 2.4 GHz** | Keep playing for ~10–15 seconds — AudioSync automatically expands its smoothing buffer and activates extra packet backups without needing any restart. |
+| **Phone cannot build (`NDK not found`)** | Check the exact folder name inside `%LOCALAPPDATA%\Android\Sdk\ndk\` and update `$env:NDK_HOME` to match it. |
 
 <details>
-<summary><strong>🧪 Optional: Standalone Local Protocol Test (For Developers)</strong></summary>
+<summary><strong>🧪 Optional: Test Without a Phone or Windows Audio</strong></summary>
 
-Test clock synchronization and UDP packet streaming locally on one machine without Windows loopback or an Android phone (broadcasts a synthetic 440 Hz metronome beep on LAN port `8081` while the local test client connects to `127.0.0.1:8080`):
+To test clock sync and packet playback locally on one PC (runs a synthetic 440 Hz metronome test broadcaster and receiver):
 
-```bash
-# Terminal 1 — Synthetic 440 Hz metronome server (from AudioSync/ root)
+```powershell
+# Terminal 1 (from AudioSync root)
 cargo run --package sync_audio_engine --bin server
 
-# Terminal 2 — Localhost sync client & audio output
+# Terminal 2 (from AudioSync root)
 cargo run --package sync_audio_engine --bin client
 ```
 
@@ -437,17 +442,15 @@ cargo run --package sync_audio_engine --bin client
 
 ## 🛠️ Tech Stack
 
-| Layer | Windows Hub | Android Node | Shared Engine |
-| :--- | :--- | :--- | :--- |
-| **User Interface** | React 19 · TypeScript · Vite 7 | React 19 · TypeScript · Vite 7 | — |
-| **App Shell** | Tauri 2 (Windows Desktop) | Tauri 2 (Android Mobile) | — |
-| **Audio Subsystem** | Windows WASAPI Loopback | Native Low-Latency Audio (`Oboe` · AAudio / OpenSL ES) | Cross-Platform Audio (CLI) |
-| **Networking** | Async & Blocking UDP | Async & Blocking UDP | Async & Blocking UDP |
-| **Binary Encoding** | Binary Serialization (`bincode`) | Binary Serialization (`bincode`) | Binary Serialization (`bincode`) |
-| **Concurrency** | Bounded Channels & Atomics | Lock-Free Seqlock & Channels | Mutex-Synchronized Buffer |
+| Layer | Windows Hub | Android Node |
+| :--- | :--- | :--- |
+| **User Interface** | React · TypeScript · Vite | React · TypeScript · Vite |
+| **Desktop / Mobile Shell** | Tauri 2 (Windows) | Tauri 2 (Android) |
+| **Audio Engine** | Windows Native Audio Capture & Playback | Low-Latency Native Android Audio |
+| **Transport & Timing** | Shared Rust Engine (Adaptive UDP + Clock Calibration) | Shared Rust Engine (Packet Recovery + Adaptive Resampling) |
 
 ---
 
 <div align="center">
-<sub>Built with 🦀 Rust · Tauri 2 · WASAPI · Oboe · Tokio</sub>
+<sub>Built with 🦀 Rust · Tauri 2 · React · Native Low-Latency Audio</sub>
 </div>
