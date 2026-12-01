@@ -205,11 +205,15 @@ fn append_stereo_samples(out: &mut Vec<f32>, valid_bytes: &[u8], frames: usize, 
 /// current default render endpoint is a virtual sink (so zero manual settings or echo occur).
 fn detect_virtual_sink_mirror_target(capture_id: &str, capture_name: &str) -> Option<Device> {
     let lower = capture_name.to_lowercase();
-    let is_virtual = lower.contains("cable") || lower.contains("virtual") || lower.contains("voicemeeter");
+    let is_virtual = lower.contains("cable")
+        || lower.contains("virtual")
+        || lower.contains("voicemeeter")
+        || lower.contains("vad");
     if !is_virtual {
         return None;
     }
     let collection = DeviceCollection::new(&Direction::Render).ok()?;
+    let mut fallback: Option<Device> = None;
     for dev in (&collection).into_iter().flatten() {
         if !matches!(dev.get_state(), Ok(DeviceState::Active)) {
             continue;
@@ -217,15 +221,27 @@ fn detect_virtual_sink_mirror_target(capture_id: &str, capture_name: &str) -> Op
         let Ok(id) = dev.get_id() else { continue };
         let Ok(name) = dev.get_friendlyname() else { continue };
         let n_low = name.to_lowercase();
-        if id != capture_id
-            && !n_low.contains("cable")
-            && !n_low.contains("virtual")
-            && !n_low.contains("voicemeeter")
+        if id == capture_id
+            || n_low.contains("cable")
+            || n_low.contains("virtual")
+            || n_low.contains("voicemeeter")
+            || n_low.contains("vad")
+        {
+            continue;
+        }
+        // Prefer analog/USB speakers or headphones over secondary HDMI/DisplayPort audio sinks
+        if n_low.contains("speaker")
+            || n_low.contains("headphone")
+            || n_low.contains("realtek")
+            || n_low.contains("usb")
         {
             return Some(dev);
         }
+        if fallback.is_none() {
+            fallback = Some(dev);
+        }
     }
-    None
+    fallback
 }
 
 #[derive(Clone)]

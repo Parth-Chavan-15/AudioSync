@@ -280,76 +280,143 @@ Every audio datagram is sized carefully for 2.4 GHz Wi-Fi and mobile hotspot rel
 ```text
 AudioSync/                        # Unified Cargo workspace root
 ├── audio_hub/                    # Windows Desktop Hub (Tauri 2 + React + WASAPI)
-│   ├── src/                      # Hub dashboard UI (broadcast controls & active node list)
-│   └── src-tauri/                # Windows loopback capture, pacing & UDP time server
+│   ├── src/                      # Zero-config Hub UI (broadcast toggle & live node list)
+│   └── src-tauri/                # MMCSS WASAPI capture/local render, FEC pacer & time server
 │
 ├── audio_node_mobile/            # Android Mobile Node (Tauri 2 + React + Oboe)
-│   ├── src/                      # Mobile UI (connection toggle & live sync telemetry)
-│   └── src-tauri/                # Clock calibration, jitter buffer, PI resampler & Oboe output
+│   ├── src/                      # Mobile UI (connect toggle & live sync telemetry)
+│   └── src-tauri/                # Context JNI WifiLock/discovery, RTT² OLS, FEC & Oboe output
 │
-└── sync_audio_engine/            # Shared wire-protocol crate & standalone test tools
-    └── src/                      # Common packet definitions & local protocol test binaries
+├── sync_audio_engine/            # Shared sync core crate & CLI protocol test binaries
+│   └── src/                      # protocol.rs, clock.rs, codec.rs, fec.rs, playout.rs, net.rs
+│
+└── scripts/                      # Helper setup scripts
+    └── setup-pc-speaker-sync.ps1 # Fetches open-source MIT Virtual Audio Driver for PC speaker sync
 ```
 
 ---
 
-## 🚀 Quick Start
+## 🚀 Complete Setup & Quick Start
+
+Everything below assumes a **fresh Windows 10/11 PC** and **any Android phone (Android 7.0 / API 24 or newer)**.
 
 ### Prerequisites
 
-| Requirement | Windows Hub | Android Node |
-| :--- | :---: | :---: |
-| **Rust Toolchain** (`rustup`, stable) | ✅ | ✅ |
-| **Node.js** (≥ 18) & `npm` | ✅ | ✅ |
-| **Windows 10 / 11** (active audio output device, 32-bit float mix) | ✅ | — |
-| **Java JDK 17+** | — | ✅ |
-| **Android SDK (API 35) & NDK** (`ANDROID_HOME`, `NDK_HOME`) | — | ✅ |
-| **Android Device** (API 24+, USB Debugging enabled) | — | ✅ |
-| **Android Rust Targets** (all 4 ABIs for universal APK, or `aarch64-linux-android` for ARM64-only) | — | ✅ |
+| Requirement | Windows Hub | Android Node | Quick Verify Command |
+| :--- | :---: | :---: | :--- |
+| **Rust Toolchain** (`rustup`, stable, MSVC toolchain on Windows) | ✅ | ✅ | `rustc --version` |
+| **Visual Studio Build Tools 2022** ("Desktop development with C++") | ✅ | ✅ | Required by Rust MSVC linker |
+| **WebView2 Runtime** (pre-installed on Windows 11 / Edge on Win 10) | ✅ | — | Included on Windows 11 |
+| **Node.js (≥ 18) & `npm`** | ✅ | ✅ | `node -v && npm -v` |
+| **Java JDK 17** | — | ✅ | `java -version` |
+| **Android Studio / SDK (API 35) + NDK (`27.x`) + Platform-Tools** | — | ✅ | `adb version` |
+| **Android Rust Targets** (all 4 ABIs for universal APK) | — | ✅ | `rustup target list --installed` |
 
-```bash
-# Add Android targets before building the universal mobile APK
+#### One-Time Rust & Cargo Setup
+
+```powershell
+# Clone the repository and enter the workspace root
+git clone https://github.com/Parth-Chavan-15/AudioSync.git
+cd AudioSync
+
+# Install all 4 Android compilation targets so the APK works on every phone/tablet/emulator
 rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
 ```
 
-### 1️⃣ Launch the Windows Hub
+---
 
-```bash
+### 1️⃣ Choose Your Audio Mode on Windows
+
+> [!IMPORTANT]
+> Windows WASAPI loopback captures audio playing out of Windows' **default playback device** at capture time (`t ≈ 0`), while mobile speakers buffer `45–250 ms` ahead (`t + buffer`) to stay immune to Wi-Fi burst jitter.
+> Choose **Option A** (fastest zero-extra-setup for mobile speakers) or **Option B** (exact `0 ms` lockstep across both **PC speakers + all phones**).
+
+#### Option A — Phones-Only Wireless Speaker Array (Zero Extra Drivers)
+1. Plug dummy headphones into your PC or turn the **physical volume knob on your PC speakers down**.
+2. **Do NOT use Windows software Mute (`0%` speaker icon):** muting in Windows silences WASAPI loopback capture too.
+3. Play any music, YouTube, or audio app normally.
+
+#### Option B — Synced PC Speakers + Phones Together (`0 ms` PC Offset)
+To let your PC speakers play silently until the exact scheduled microsecond that phones emit sound:
+1. From the `AudioSync/` repo root, run the included open-source helper script:
+   ```powershell
+   .\scripts\setup-pc-speaker-sync.ps1
+   ```
+   - This fetches the latest **MIT-licensed, SignPath-signed** release of [VirtualDrivers/Virtual-Audio-Driver](https://github.com/VirtualDrivers/Virtual-Audio-Driver) into `%LOCALAPPDATA%\AudioSync\VirtualAudioDriver`, opens the folder, and launches the Windows **Add Hardware Wizard** (`hdwwiz.exe`).
+   - Follow the wizard: **Next** → **Install hardware manually (Advanced)** → **Sound, video and game controllers** → **Have Disk...** → select `VirtualAudioDriver.inf` → finish install.
+   *(Alternative: you may also use *VB-Audio Virtual Cable*; Hub automatically recognizes endpoints containing `Virtual`, `Cable`, `Voicemeeter`, or `VAD`.)*
+2. Set the newly installed **Virtual Audio Speaker** as your **Windows Default Output Device** (*Settings → System → Sound*).
+3. **Zero-Lag Tip for Games & Calls:** Leave the Virtual Speaker as Windows Default so Chrome/Spotify/media sync across **PC + all phones**, and in **Windows Settings → System → Sound → Volume mixer**, explicitly pin competitive games or Discord/Zoom to your real physical Speakers/Headset so interactive audio stays at `~10 ms` local latency.
+4. When you start broadcasting, `audio_hub` automatically detects that Windows default output is virtual and mirrors delayed, phase-locked audio out to your physical PC speakers at `0 ms` offset alongside every phone!
+
+---
+
+### 2️⃣ Build & Launch the Windows Hub
+
+#### Option 1 — Run in Development Mode
+```powershell
 cd audio_hub
 npm install
 npm run tauri dev
 ```
 
-1. Ensure an audio output device (speakers/headphones) is active in Windows Sound settings, then play audio on your PC.
-2. In **Master Audio Hub**, click **`START AUDIO BROADCAST`**. Everything (buffer adaptation, 3x-FEC compact fallback, and local Virtual-Sink mirroring if installed) runs automatically.
-3. Status switches to **`Broadcast Engine Initialized and Verified.`** (listening for time sync on **UDP `:8080`** and streaming audio on **UDP `:8081`**).
+#### Option 2 — Build Standalone Windows Binary (`audio_hub.exe`)
+```powershell
+cd audio_hub
+npm install
+npm run tauri build -- --no-bundle
+```
+Run the compiled standalone executable at `target\release\audio_hub.exe`.
 
-> [!TIP]
-> Ensure PC and Android phone(s) are on the **same Wi-Fi, 5 GHz Mobile Hotspot, or USB-RNDIS tether** (with router AP/client isolation disabled), and allow Windows Firewall access for UDP ports `8080` and `8081`.
-> In Phones-Only mode without a Virtual Sink, turn PC speakers down physically (hardware knob / dummy jack — **not** Windows software mute, which silences WASAPI loopback).
+1. Ensure music or desktop audio is playing.
+2. Click **`START AUDIO BROADCAST`**. Status updates to **`Broadcast Engine Initialized and Verified.`** (listening on **UDP `:8080`** for time sync and streaming audio on **UDP `:8081`**).
 
-### 2️⃣ Install & Launch the Android Node
+> [!WARNING]
+> **Windows Firewall & Network Rules (Critical for New Setups):**
+> 1. Ensure PC and phone(s) are on the **same Wi-Fi router, 5 GHz Mobile Hotspot, or USB-RNDIS tether** with **AP/Client Isolation disabled**.
+> 2. When prompted by Windows Firewall, allow `audio_hub` / `node` on **BOTH Private and Public networks** (Windows automatically marks Mobile Hotspots and some routers as **Public** networks!). If you skipped the prompt, allow inbound UDP ports `8080` and `8081` for all profiles in **Windows Defender Firewall**.
 
-Connect any Android phone (API 24+, **USB Debugging** enabled and authorized) on the same Wi-Fi network. If `ANDROID_HOME` / `NDK_HOME` aren't set globally on Windows, export them in PowerShell first:
+---
+
+### 3️⃣ Build & Install on Any Android Device (API 24+)
+
+1. Enable **Developer Options → USB Debugging** on your Android phone (or skip USB debugging and copy the built `.apk` file onto any phone directly).
+2. In PowerShell, point `ANDROID_HOME` and `NDK_HOME` to your Android SDK and NDK `27.x` paths (omit if already set in System Environment Variables):
 
 ```powershell
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
-$env:NDK_HOME = "$env:ANDROID_HOME\ndk\<your-ndk-version>" # e.g. 27.0.12077973
+# Replace <ndk-version> with your installed NDK folder, e.g. 27.0.12077973
+$env:NDK_HOME = "$env:ANDROID_HOME\ndk\27.0.12077973"
 $env:PATH = "$env:ANDROID_HOME\platform-tools;$env:PATH"
 
 cd audio_node_mobile
 npm install
-# Universal multi-ABI APK (arm64-v8a, armeabi-v7a, x86, x86_64) — runs on any Android device:
+
+# Builds a universal 4-ABI APK (arm64-v8a, armeabi-v7a, x86, x86_64) for any Android device:
 npm run tauri android build -- --apk --debug
+
+# Install over USB onto any connected phone (repeat for phone #2, #3, etc. — or copy the APK file directly):
 adb install -r "src-tauri\gen\android\app\build\outputs\apk\universal\debug\app-universal-debug.apk"
 adb shell am start -n com.parth.audionode/.MainActivity
 ```
 
 > [!NOTE]
-> Building the standalone debug APK bundles the UI inside the APK so the phone runs untethered over Wi-Fi and avoids any `localhost:1420` Vite port collision while `audio_hub` is running in dev mode. For faster single-phone builds during personal iteration, pass `--target aarch64`.
+> Building with `tauri android build -- --apk --debug` bundles the web assets right inside the APK so phones run completely untethered over Wi-Fi/Hotspots with no `localhost:1420` dev-server conflicts. For single-phone dev iteration, pass `--target aarch64` for faster builds.
 
-1. Tap **`CONNECT & SYNC`** in the **Audio Node** app.
-2. Initial calibration auto-discovers your PC over Wi-Fi / Hotspot / USB, locks onto the Hub (`LOCKED TO HUB: <IP>`), and transitions to **`ACTIVE SYNC`** with live automatic adaptation.
+3. Open **Audio Node** on every phone on the network and tap **`CONNECT & SYNC`**.
+4. Wait ~1–2 seconds for `Auto-Discovering Hub...` → `LOCKED TO HUB: <IP>` → **`ACTIVE SYNC`** (and let playback run ~25–30 seconds so long-window crystal skew calibration settles completely).
+5. Place multiple phones side-by-side: they lock together automatically, adapting buffer depth (`45–250 ms`) and `Auto 3x-FEC Compact` (`≥ 3` nodes or loss) without manual sliders.
+
+---
+
+### 4️⃣ Troubleshooting
+
+| Symptom | Cause & Instant Fix |
+| :--- | :--- |
+| **`Hub not found on Wi-Fi / Hotspot`** | Allow `audio_hub.exe` UDP ports `8080` & `8081` on **both Private & Public** Windows Firewall profiles; ensure phones are not on Guest Wi-Fi / AP Client Isolation. |
+| **Connected & Synced, but zero sound** | Check Windows output is not muted at 0% / software-muted (use hardware speaker volume down for Phones-Only mode, or Option B Virtual Sink for synced PC speakers). |
+| **PC speakers play slightly ahead of phones** | Enable **Option B** (`.\scripts\setup-pc-speaker-sync.ps1`) and set the Virtual Speaker as Windows Default Output so `audio_hub` delays PC speakers identically to phones. |
+| **Occasional crackle on 2.4 GHz or 3+ phones** | Wait ~15 s for `AdaptiveController` + `Auto 3x-FEC Compact` to settle (`Auto Buffer` slews cleanly up toward stability without drops), or switch PC to a 5 GHz Mobile Hotspot. |
 
 <details>
 <summary><strong>🧪 Optional: Standalone Local Protocol Test (For Developers)</strong></summary>
