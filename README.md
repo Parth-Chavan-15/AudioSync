@@ -36,7 +36,7 @@ Unlike ordinary wireless speakers or Bluetooth, phones do not simply play packet
 
 ---
 
-## 🏗️ Architecture
+## 🧩 Architecture
 
 AudioSync splits the job cleanly into a **Windows Hub** (captures desktop sound and serves master clock time), a **Shared Core** (packet framing, error recovery, and clock alignment), and one or more **Android Nodes** (listen, heal dropped packets, and play in sync).
 
@@ -413,7 +413,7 @@ adb shell am start -n com.parth.audionode/.MainActivity
 
 ---
 
-## 🛠️ Troubleshooting
+## 🔧 Troubleshooting
 
 | What You See | Why It Happens & How to Fix It |
 | :--- | :--- |
@@ -440,7 +440,7 @@ cargo run --package sync_audio_engine --bin client
 
 ---
 
-## 🛠️ Tech Stack
+## 📦 Tech Stack
 
 | Layer | Windows Hub | Android Node |
 | :--- | :--- | :--- |
