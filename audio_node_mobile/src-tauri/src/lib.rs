@@ -15,6 +15,8 @@ use oboe::{
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+#[cfg(target_os = "android")]
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{command, AppHandle, Emitter, State};
@@ -566,6 +568,7 @@ struct OboeCallbackState {
     engine: PlayoutEngine,
     play_flag: Arc<AtomicBool>,
     stream_broken: Arc<AtomicBool>,
+    callback_alive: Arc<AtomicU64>,
     clock_state: Arc<ClockState>,
     mono_clock: MonoClock,
     hw_filter: HwLatencyFilter,
@@ -652,6 +655,7 @@ impl AudioOutputCallback for OboeF32Callback {
         audio_data: &mut [(f32, f32)],
     ) -> DataCallbackResult {
         self.0.callback_count += 1;
+        self.0.callback_alive.fetch_add(1, Ordering::Relaxed);
         let connected = self.0.play_flag.load(Ordering::Acquire);
 
         let Some(speaker_master_now) = self.0.next_speaker_now_us(audio_stream) else {
@@ -702,6 +706,7 @@ impl AudioOutputCallback for OboeI16Callback {
         audio_data: &mut [(i16, i16)],
     ) -> DataCallbackResult {
         self.0.callback_count += 1;
+        self.0.callback_alive.fetch_add(1, Ordering::Relaxed);
         let connected = self.0.play_flag.load(Ordering::Acquire);
 
         let Some(speaker_master_now) = self.0.next_speaker_now_us(audio_stream) else {
@@ -728,6 +733,7 @@ fn run_oboe_stream<F>(
     stream: &mut oboe::AudioStreamAsync<oboe::Output, F>,
     keepalive_flag: &AtomicBool,
     stream_broken: &AtomicBool,
+    callback_alive: &AtomicU64,
     init_tx: &mut Option<tokio::sync::oneshot::Sender<bool>>,
     label: &str,
 ) -> bool
@@ -757,6 +763,9 @@ where
         let _ = tx.send(true);
     }
 
+    let mut last_cb = callback_alive.load(Ordering::Relaxed);
+    let mut stalled_ticks = 0u32;
+
     while keepalive_flag.load(Ordering::Acquire) {
         if stream_broken.load(Ordering::Acquire) {
             eprintln!("OBOE WATCHDOG ({}): error callback triggered; restarting stream.", label);
@@ -769,6 +778,20 @@ where
         ) {
             eprintln!("OBOE WATCHDOG ({}): unexpected state {:?}; restarting stream.", label, st);
             break;
+        }
+        let cur_cb = callback_alive.load(Ordering::Relaxed);
+        if cur_cb == last_cb {
+            stalled_ticks += 1;
+            if stalled_ticks >= 15 {
+                eprintln!(
+                    "OBOE WATCHDOG ({}): audio callback stalled for 1.5s; restarting stream.",
+                    label
+                );
+                break;
+            }
+        } else {
+            last_cb = cur_cb;
+            stalled_ticks = 0;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -793,10 +816,14 @@ fn spawn_audio_thread(
 
         while keepalive_flag.load(Ordering::Acquire) {
             let stream_broken = Arc::new(AtomicBool::new(false));
-            let make_state = |rx: Receiver<DecodedAudioFrame>, broken: Arc<AtomicBool>| OboeCallbackState {
+            let callback_alive = Arc::new(AtomicU64::new(0));
+            let make_state = |rx: Receiver<DecodedAudioFrame>,
+                              broken: Arc<AtomicBool>,
+                              alive: Arc<AtomicU64>| OboeCallbackState {
                 engine: PlayoutEngine::new(rx, 48_000),
                 play_flag: play_flag.clone(),
                 stream_broken: broken,
+                callback_alive: alive,
                 clock_state: clock_state.clone(),
                 mono_clock,
                 hw_filter: HwLatencyFilter::new(12_000.0),
@@ -817,13 +844,18 @@ fn spawn_audio_thread(
                 .set_sample_rate_conversion_quality(SampleRateConversionQuality::Fastest)
                 .set_stereo()
                 .set_f32()
-                .set_callback(OboeF32Callback(make_state(pkt_rx.clone(), stream_broken.clone())));
+                .set_callback(OboeF32Callback(make_state(
+                    pkt_rx.clone(),
+                    stream_broken.clone(),
+                    callback_alive.clone(),
+                )));
 
             if let Ok(mut stream) = builder_f32.open_stream() {
                 if run_oboe_stream(
                     &mut stream,
                     &keepalive_flag,
                     &stream_broken,
+                    &callback_alive,
                     &mut init_tx_opt,
                     "low-latency-f32",
                 ) {
@@ -842,13 +874,18 @@ fn spawn_audio_thread(
                     .set_sample_rate_conversion_quality(SampleRateConversionQuality::Fastest)
                     .set_stereo()
                     .set_i16()
-                    .set_callback(OboeI16Callback(make_state(pkt_rx.clone(), stream_broken.clone())));
+                    .set_callback(OboeI16Callback(make_state(
+                        pkt_rx.clone(),
+                        stream_broken.clone(),
+                        callback_alive.clone(),
+                    )));
 
                 if let Ok(mut stream) = builder_i16.open_stream() {
                     if run_oboe_stream(
                         &mut stream,
                         &keepalive_flag,
                         &stream_broken,
+                        &callback_alive,
                         &mut init_tx_opt,
                         "low-latency-i16",
                     ) {
@@ -866,7 +903,11 @@ fn spawn_audio_thread(
                         .set_format_conversion_allowed(true)
                         .set_stereo()
                         .set_i16()
-                        .set_callback(OboeI16Callback(make_state(pkt_rx.clone(), stream_broken.clone())));
+                        .set_callback(OboeI16Callback(make_state(
+                            pkt_rx.clone(),
+                            stream_broken.clone(),
+                            callback_alive.clone(),
+                        )));
 
                     match builder_compat.open_stream() {
                         Ok(mut stream) => {
@@ -874,6 +915,7 @@ fn spawn_audio_thread(
                                 &mut stream,
                                 &keepalive_flag,
                                 &stream_broken,
+                                &callback_alive,
                                 &mut init_tx_opt,
                                 "compat-i16",
                             ) {
@@ -1265,7 +1307,7 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
                 }
             }
         }
-        let Some(audio_socket) = bound else { return };
+        let Some(mut audio_socket) = bound else { return };
 
         tune_std_udp_socket(&audio_socket, Some(1_048_576), None, Some(DSCP_EF_TOS));
         let _ = audio_socket.set_read_timeout(Some(Duration::from_millis(50)));
@@ -1273,19 +1315,46 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         let mut fec = FecReceiver::new();
         let mut decoded_batch = Vec::with_capacity(4);
         let mut buf = [0u8; 8192];
+        let mut net_errs = 0u32;
 
         while listen_flag.load(Ordering::Acquire) {
-            if let Ok((len, _)) = audio_socket.recv_from(&mut buf) {
-                if let Ok(packet) = bincode::deserialize::<AudioPacket>(&buf[..len]) {
-                    fec.ingest(&packet, &mut decoded_batch);
-                    recv_stats
-                        .drops_recovered
-                        .store(fec.drops_recovered, Ordering::Relaxed);
-                    recv_stats
-                        .drops_unrecovered
-                        .store(fec.drops_unrecovered, Ordering::Relaxed);
-                    for frame in decoded_batch.drain(..) {
-                        let _ = pkt_tx.try_send(frame);
+            match audio_socket.recv_from(&mut buf) {
+                Ok((len, _)) => {
+                    net_errs = 0;
+                    if let Ok(packet) = bincode::deserialize::<AudioPacket>(&buf[..len]) {
+                        fec.ingest(&packet, &mut decoded_batch);
+                        recv_stats
+                            .drops_recovered
+                            .store(fec.drops_recovered, Ordering::Relaxed);
+                        recv_stats
+                            .drops_unrecovered
+                            .store(fec.drops_unrecovered, Ordering::Relaxed);
+                        for frame in decoded_batch.drain(..) {
+                            let _ = pkt_tx.try_send(frame);
+                        }
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    net_errs = 0;
+                }
+                Err(_) => {
+                    net_errs = net_errs.saturating_add(1);
+                    if net_errs >= 10 {
+                        if let Ok(fresh) = bind_reuse_udp_socket("0.0.0.0:8081") {
+                            tune_std_udp_socket(&fresh, Some(1_048_576), None, Some(DSCP_EF_TOS));
+                            let _ = fresh.set_read_timeout(Some(Duration::from_millis(50)));
+                            audio_socket = fresh;
+                            net_errs = 0;
+                        } else {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
                     }
                 }
             }

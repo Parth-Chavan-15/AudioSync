@@ -272,61 +272,54 @@ $$\text{Clock Offset} = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
 
 ---
 
-## 🚀 Quick Setup
+## 🚀 Quick Setup *(2 Minutes, No Coding Tools Needed)*
 
 > [!TIP]
-> **No compilers or developer tools required.** Just download the pre-built **Windows Hub** and **Universal Android APK**, connect to the same network, and play. Works with **1, 2, 5, or as many Android phones and tablets** as you want.
+> Works with **1, 2, 5, or 15+ Android phones & tablets simultaneously** (`Android 7.0+`) over home Wi-Fi, Mobile Hotspot, or USB Tethering.
 
-### Step 1 — Start AudioSync Hub on Windows (10 / 11)
+### 1. Download & Run on Windows PC (`Windows 10 / 11`)
 
-1. Open **[AudioSync GitHub Releases](https://github.com/Parth-Chavan-15/AudioSync/releases/latest)** and download either:
+1. Open **[GitHub Releases](https://github.com/Parth-Chavan-15/AudioSync/releases/latest)** and download either:
    - **`AudioSync-Hub-Windows-Setup.exe`** *(standard Windows installer)*, or
-   - **`AudioSync-Hub-Windows-Portable.exe`** *(single portable executable — double-click and run with zero installation)*.
-2. Play any music, video, or audio app on your PC.
-3. Launch AudioSync Hub and click **`START AUDIO BROADCAST`**. Status turns green: **`Broadcast Engine Initialized and Verified.`**.
-
-> [!WARNING]
-> **Important First-Time Firewall Check:**
-> - Make sure your PC and Android phone(s) are on the **same Wi-Fi network, Mobile Hotspot, or USB Tethering link**.
-> - When **Windows Defender Firewall** pops up on first launch, check **BOTH Private networks AND Public networks** *(Windows labels Mobile Hotspots as **Public** networks by default!)*.
-> - If you closed that prompt earlier, open **Windows Defender Firewall → Allow an app through firewall**, find AudioSync Hub, and enable both **Private** and **Public** boxes (or allow inbound UDP ports `8080` and `8081`).
+   - **`AudioSync-Hub-Windows-Portable.exe`** *(single portable `.exe` — no install required)*.
+2. **If Microsoft Edge warns *"isn't commonly downloaded" / `Publisher: Unknown`:**
+   - Because AudioSync is free, unsigned open-source software, Edge & SmartScreen warn on brand-new releases.
+   - In Edge Downloads, hover over the file → click **`...`** *(More actions)* → **`Keep`** → click **`Show more`** → **`Keep anyway`** *(or verify its hash in [Security](#-security--verification) below)*.
+   - When opening the file, if **"Windows protected your PC"** appears, click **`More info`** → **`Run anyway`**.
+3. Play any audio on your PC (Spotify, YouTube, browser, etc.), open AudioSync Hub, and click **`START AUDIO BROADCAST`**.
+4. When **Windows Defender Firewall** prompts on first run, tick **BOTH `Private` AND `Public` networks** *(Windows labels Mobile Hotspots as **Public** networks!)*.
 
 ---
 
-### Step 2 — Install on Every Android Phone / Tablet (`7.0+`)
+### 2. Install & Connect on Your Android Phone(s)
 
-1. On **each** Android phone or tablet you want to turn into a speaker, open **[AudioSync GitHub Releases](https://github.com/Parth-Chavan-15/AudioSync/releases/latest)** and download **`AudioSync-Android-Universal.apk`**.
-   - *One Universal APK runs on every Android phone & tablet processor (32-bit & 64-bit).*
-   - If Android asks *"For your security, your phone currently isn't allowed to install unknown apps from this source"*, tap **Settings → Allow from this source** and install.
-2. Open **Audio Node** on each phone and tap **`CONNECT & SYNC`**.
-3. Wait ~1 second for **`ACTIVE SYNC`** *(and let audio play ~25–30 seconds so long-window crystal drift locks in completely)*. Each phone's IP appears live as **`● SYNCED`** on your Windows Hub!
+1. On **each phone or tablet** you want to use as a speaker, open **[GitHub Releases](https://github.com/Parth-Chavan-15/AudioSync/releases/latest)** in Chrome and download **`AudioSync-Android-Universal.apk`**.
+   - Tap the downloaded `.apk` → tap **Settings → Allow from this source** if prompted → **Install**.
+2. Connect your PC and **all phones** to the **same Wi-Fi or Mobile Hotspot** *(avoid college/office Wi-Fi with AP/Client Isolation)*.
+3. Open **Audio Node** on each phone and tap **`CONNECT & SYNC`**.
+4. Wait ~1 second for **`ACTIVE SYNC`** *(and let audio play ~25–30 seconds for full crystal clock calibration)*. Every connected phone appears live as **`● SYNCED`** inside the Windows Hub.
 
 ---
 
-### Step 3 — Choose Your Speaker Layout
+### 3. Pick How You Want to Hear Your Speakers
 
-#### Why There Is a Tiny `45–250 ms` Difference Between PC and Phones *(And Why It Exists)*
+#### Why Is There a Tiny `45–250 ms` Gap Between Unbuffered PC Speakers and Phones?
+- **Wired vs. Wireless Physics:** Standard PC speakers play sound immediately over wire, while Wi-Fi/hotspots deliver packets in uneven bursts.
+- **Why AudioSync Buffers Slightly Ahead:** Rather than playing packets unevenly and causing clicks or echo between phones, AudioSync schedules each audio chunk **`45–250 ms` in the future** so every phone waits for the exact same microsecond together.
+- **Pick One Mode:** Because unbuffered PC speakers play slightly early compared to that `45–250 ms` wireless cushion, choose **Option A** *(phones only)* or **Option B** *(PC speakers + phones locked together at `0 ms`)*.
 
-- **Wired vs. Wireless Physics:** Physical PC speakers play sound almost the instant Windows outputs it. Over Wi-Fi or a mobile hotspot, however, packets arrive in uneven bursts caused by wireless traffic and signal noise.
-- **Why Phones Buffer Slightly Ahead:** If phones played each audio packet the moment it reached the Wi-Fi chip, every wireless micro-stutter would create clicks and push phones out of sync with each other. Instead, AudioSync schedules audio chunks **`45–250 ms` into the future** *(45 ms on fast Wi-Fi/USB, automatically stretching up to 250 ms only when 2.4 GHz interference rises)*. Every phone collects packets inside that safety cushion and plays on the exact same scheduled millisecond.
-- **What That Means for Your PC Speakers:** Because phones wait inside that `45–250 ms` cushion while standard PC speakers play right away, leaving normal PC speakers turned up creates a slight echo ahead of your phones. Pick **Option A** to listen strictly on your phones, or **Option B** to hold your PC speakers back by that exact same amount so **PC + every phone hit the beat together**.
-
-#### Option A — Wireless Multi-Phone Speaker Array *(Fastest, Zero Extra Drivers)*
-1. Listen strictly through your synchronized phones and tablets.
-2. Turn your physical PC speakers down using their **hardware volume knob** (or plug in dummy headphones).
-3. **Do NOT click Mute in Windows** — Windows software mute silences desktop audio capture too, leaving connected phones silent.
+#### Option A — Wireless Multi-Phone Speakers Only *(Fastest, Zero Extra Drivers)*
+1. Listen solely through your synchronized phones/tablets.
+2. Turn your physical PC speakers down with their **hardware volume knob** *(or plug in dummy headphones — never click Mute in Windows, because Windows mute silences capture too)*.
 
 #### Option B — Synced PC Speakers + All Phones Together (`0 ms` Offset) *(Optional, Secure-Boot Safe)*
-Route Windows audio into a silent Microsoft-WHQL-signed virtual speaker first so AudioSync Hub can send timed packets to your phones **and** play matched, intentionally delayed audio back out of your real PC speakers at the exact same moment:
+Want your PC's own speakers to play on the exact same beat alongside every phone? Route Windows apps into a silent Microsoft-signed virtual speaker first so AudioSync captures it **and** delays playback to your real PC speakers by the exact same `45–250 ms` cushion:
 
-1. **Install VB-Audio Virtual Cable *(Windows 10 & 11, Secure Boot Friendly)*:**
-   - Download **`VBCABLE_Driver_Pack46.zip`** directly from **[vb-audio.com/Cable](https://vb-audio.com/Cable/)** *(free donationware with official Microsoft Windows Hardware Compatibility signatures — zero Test-Mode or BIOS changes needed; AudioSync does not bundle it directly out of respect for its license)*.
-   - Extract the zip, right-click **`VBCABLE_Setup_x64.exe` → Run as administrator**, click **Install Driver**, and **reboot your PC once**.
-2. **Select `CABLE Input` as Default Output:**
-   - Open **Windows Settings → System → Sound → Output** and choose **`CABLE Input (VB-Audio Virtual Cable)`** *(or run `powershell -ExecutionPolicy Bypass -File .\scripts\setup-pc-speaker-sync.ps1` to verify/open Sound Settings automatically)*.
-3. **Start Synced Playback:**
-   - Click **`START AUDIO BROADCAST`** in AudioSync Hub — it detects **`CABLE Input`** automatically and plays phase-locked audio through both your real PC speakers and every connected Android phone together.
-   - **Pro Tip for Gamers & Voice Calls (`Windows Volume Mixer`):** A tiny `45–250 ms` buffer is completely unnoticeable for music, YouTube, or movies across a room, but live competitive games or Discord voice chat feel best with instant zero-delay feedback. Leave **`CABLE Input`** as your Windows Default so browsers and Spotify fill the room across PC + phones, then open **Windows Settings → System → Sound → Volume mixer** and route just your game or voice app straight to your physical headset.
+1. Download **`VBCABLE_Driver_Pack46.zip`** directly from **[vb-audio.com/Cable](https://vb-audio.com/Cable/)** *(free Microsoft WHQL-signed donationware — works cleanly with Windows 10 & 11 Secure Boot enabled)*.
+2. Extract the zip → right-click **`VBCABLE_Setup_x64.exe` → Run as administrator** → click **Install Driver** → **reboot your PC once**.
+3. Open **Windows Settings → System → Sound → Output** and choose **`CABLE Input (VB-Audio Virtual Cable)`** *(or run `powershell -ExecutionPolicy Bypass -File .\scripts\setup-pc-speaker-sync.ps1` to verify)*.
+4. Click **`START AUDIO BROADCAST`** in AudioSync Hub — it detects **`CABLE Input`** automatically and plays phase-locked audio through both your PC speakers and every connected phone together.
+   - **Pro Tip for Gamers (`Windows Volume Mixer`):** Leave **`CABLE Input`** as default so Chrome/Spotify fill the room across PC + phones, then open **Windows Settings → System → Sound → Volume mixer** and route competitive games or Discord straight to your wired headset with `0 ms` lag.
 
 ---
 
@@ -416,7 +409,7 @@ cargo run --package sync_audio_engine --bin client
   ```powershell
   Get-FileHash .\AudioSync-Hub-Windows-Setup.exe -Algorithm SHA256
   ```
-- **Why SmartScreen / Android Prompts Appear:** Because AudioSync is a free, community open-source project without commercial paid EV code-signing certificates, Windows SmartScreen or Android *"Install unknown apps"* may ask once before launching. You can always verify SHA-256 hashes or audit the GitHub Actions workflow directly.
+- **Why Edge / SmartScreen (`Publisher: Unknown`) Prompts Appear:** New GitHub-hosted open-source executables do not include commercial paid EV/Trusted Signing certificates or built-up Microsoft download reputation yet, so Edge warns *"isn't commonly downloaded"* and SmartScreen shows `Publisher: Unknown`. You can click **`...` → `Keep` → `Show more` → `Keep anyway`** in Edge (`More info` → `Run anyway` in Windows), check the SHA-256 above against `SHA256SUMS.txt`, or audit `.github/workflows/release.yml` directly. *(For maintainers wanting zero warnings, sign release artifacts using **Microsoft Azure Trusted Signing** or open-source **SignPath.io** in CI.)*
 
 ---
 

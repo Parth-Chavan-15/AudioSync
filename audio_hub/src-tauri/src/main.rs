@@ -567,16 +567,17 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
         const FRAMES_SINGLE_HIFI: usize = 160;
         const FRAMES_MULTI_HIFI: usize = 240; // 200 pps: lossless PCM16 + 1x FEC fits < 1280B MTU
         const FRAMES_COMPACT_FEC: usize = 320; // 150 pps: ADPCM4 + 2x FEC fits < 1280B MTU
+        const FRAMES_SWARM_COMPACT: usize = 360; // 133 pps for 8+ clients: 3x ADPCM4 fits < 1280B MTU
         const MAX_BUFFER_SLEW_PER_PKT_US: f64 = 3.0; // ~900 µs/sec smooth slew — zero timeline gaps!
 
         let mut sequence_number: u64 = 0;
         let mut anchor_us: Option<f64> = None;
         let mut last_sample_rate: u32 = 0;
         let mut smoothed_buffer_us: f64 = target_buffer_us.load(Ordering::Acquire) as f64;
-        let mut client_snapshot: Vec<SocketAddr> = Vec::with_capacity(16);
+        let mut client_snapshot: Vec<SocketAddr> = Vec::with_capacity(32);
         let mut fec_ring: VecDeque<SentHistorySlice> = VecDeque::with_capacity(4);
         let mut last_stats_emit_us: u64 = 0;
-        let mut carry_samples: Vec<f32> = Vec::with_capacity(FRAMES_COMPACT_FEC * 2);
+        let mut carry_samples: Vec<f32> = Vec::with_capacity(FRAMES_SWARM_COMPACT * 2);
 
         while consumer_flag.load(Ordering::Acquire) {
             match audio_rx.recv_timeout(Duration::from_millis(250)) {
@@ -602,7 +603,9 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                     };
 
                     let use_compact_fec = client_count >= 3 || drops_seen;
-                    let frames_per_pkt = if use_compact_fec {
+                    let frames_per_pkt = if client_count >= 8 {
+                        FRAMES_SWARM_COMPACT
+                    } else if use_compact_fec {
                         FRAMES_COMPACT_FEC
                     } else if client_count >= 2 {
                         FRAMES_MULTI_HIFI
@@ -697,6 +700,10 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                                 for offset in 0..n {
                                     let addr = client_snapshot[(start_idx + offset) % n];
                                     let _ = socket.send_to(&bytes, addr);
+                                    // Smooth TX ring pressure when blasting 6+ phones concurrently
+                                    if n >= 6 && (offset & 3) == 3 {
+                                        std::thread::yield_now();
+                                    }
                                 }
                             }
                         }
@@ -795,7 +802,7 @@ async fn start_time_server(
             let client_ip = client_addr.ip();
             let audio_target = SocketAddr::new(client_ip, 8081);
 
-            let (current_buf_us, delta_u, delta_unrec) = {
+            let (current_buf_us, delta_u, delta_unrec, emit_payload) = {
                 let mut map = clients.lock().unwrap();
                 let entry = map.entry(client_id).or_insert_with(|| ConnectedClient {
                     audio_target,
@@ -814,7 +821,21 @@ async fn start_time_server(
                 entry.underruns = ping.underruns;
                 entry.drops_recovered = ping.drops_recovered;
                 entry.drops_unrecovered = ping.drops_unrecovered;
-                (buffer_us.load(Ordering::Acquire), delta_u, delta_unrec)
+                let buf_snapshot = buffer_us.load(Ordering::Acquire);
+                let emit_payload = if t1.saturating_sub(entry.last_ui_emit_us) >= 400_000 {
+                    entry.last_ui_emit_us = t1;
+                    Some(ClientTelemetryEvent {
+                        id: client_id,
+                        ip: client_ip.to_string(),
+                        last_seen: t1,
+                        drops_recovered: entry.drops_recovered,
+                        drops_unrecovered: entry.drops_unrecovered,
+                        buffer_ms: buf_snapshot as f64 / 1000.0,
+                    })
+                } else {
+                    None
+                };
+                (buf_snapshot, delta_u, delta_unrec, emit_payload)
             };
 
             let t2 = hub_clock.now_us();
@@ -833,27 +854,6 @@ async fn start_time_server(
                 let mut ctrl = adaptive.lock().unwrap();
                 ctrl.on_client_feedback(t1, delta_u, delta_unrec, ping.queue_headroom_us);
             }
-
-            let emit_payload = {
-                let mut map = clients.lock().unwrap();
-                if let Some(entry) = map.get_mut(&client_id) {
-                    if t1.saturating_sub(entry.last_ui_emit_us) >= 400_000 {
-                        entry.last_ui_emit_us = t1;
-                        Some(ClientTelemetryEvent {
-                            id: client_id,
-                            ip: client_ip.to_string(),
-                            last_seen: t1,
-                            drops_recovered: entry.drops_recovered,
-                            drops_unrecovered: entry.drops_unrecovered,
-                            buffer_ms: current_buf_us as f64 / 1000.0,
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
 
             if let Some(payload) = emit_payload {
                 let _ = app_handle.emit("client-ping", payload);
