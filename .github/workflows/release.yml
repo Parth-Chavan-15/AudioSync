@@ -42,18 +42,12 @@ jobs:
       - name: Verify & stage Windows release assets
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/setup-pc-speaker-sync.ps1" -VerifyOnly
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           $nsis = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $nsis) { throw "NSIS setup installer was not produced." }
           Copy-Item $nsis.FullName "release-artifacts/AudioSync-Hub-Windows-Setup.exe"
           Copy-Item "target/release/audio_hub.exe" "release-artifacts/AudioSync-Hub-Windows-Portable.exe"
           Copy-Item "scripts/setup-pc-speaker-sync.ps1" "release-artifacts/setup-pc-speaker-sync.ps1"
-
-          New-Item -ItemType Directory -Force -Path kit-stage/drivers/virtual-audio-driver | Out-Null
-          Copy-Item "scripts/setup-pc-speaker-sync.ps1" "kit-stage/setup-pc-speaker-sync.ps1"
-          Copy-Item "drivers/virtual-audio-driver/*" "kit-stage/drivers/virtual-audio-driver/"
-          Compress-Archive -Path "kit-stage/*" -DestinationPath "release-artifacts/AudioSync-PC-Speaker-Sync-Kit.zip" -Force
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
@@ -149,6 +143,5 @@ jobs:
             release-artifacts/AudioSync-Hub-Windows-Setup.exe
             release-artifacts/AudioSync-Hub-Windows-Portable.exe
             release-artifacts/AudioSync-Android-Universal.apk
-            release-artifacts/AudioSync-PC-Speaker-Sync-Kit.zip
             release-artifacts/setup-pc-speaker-sync.ps1
             release-artifacts/SHA256SUMS.txt

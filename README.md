@@ -35,7 +35,7 @@ Unlike ordinary wireless speakers or Bluetooth, phones do not simply play audio 
 | **True Speaker-Cone Alignment** | Measures each phone's real audio chip delay (~12 ms to 150+ ms) and matches crystal clock speed over a rolling window so budget phones and flagships hit the beat together. |
 | **Survives 2.4 GHz Wi-Fi & Phone Hotspots** | Keeps packets compact to prevent Wi-Fi fragmentation and embeds lightweight backup audio inside every packet (automatically doubling backups when wireless loss appears or 3+ phones join). |
 | **Wi-Fi, Hotspot & USB Tethering Discovery** | Finds your PC automatically across home routers, PC or phone Mobile Hotspots, and USB tethering — no IP entry needed — while locking Android Wi-Fi radios in low-latency mode even with the screen off. |
-| **Optional `0 ms` PC Speaker Lockstep + Per-App Game Routing** | Want your PC's own speakers to play in perfect time alongside your phones? Our 1-click signed driver helper (Windows 11) or free virtual cable support (Windows 10) lets AudioSync delay your PC speakers to match the exact phone beat — while Windows Volume Mixer lets gamers keep live games and voice chat instant on a wired headset at the same time. |
+| **Optional `0 ms` PC Speaker Lockstep + Per-App Game Routing** | Want your PC's own speakers to play in perfect time alongside your phones? Pair AudioSync with free Microsoft WHQL-signed **VB-Audio Virtual Cable** (works safely on Windows 10 & 11 with Secure Boot enabled) so AudioSync holds your desktop speakers to match your phones at `0 ms` offset — while Windows Volume Mixer lets gamers keep live games and voice chat instant on a wired headset. |
 | **Self-Healing Capture** | Bridges silent gaps without drifting and reattaches automatically if you plug in headphones or switch Windows audio outputs mid-playback. |
 
 ---
@@ -316,25 +316,17 @@ $$\text{Clock Offset} = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
 2. Turn your physical PC speakers down using their **hardware volume knob** (or plug in dummy headphones).
 3. **Do NOT click Mute in Windows** — Windows software mute silences desktop audio capture too, leaving connected phones silent.
 
-#### Option B — Synced PC Speakers + All Phones Together (`0 ms` Offset) *(Optional, 1-Click Install)*
-Route Windows audio into a silent virtual speaker first so AudioSync Hub can send timed packets to your phones **and** play matched, intentionally delayed audio back out of your real PC speakers at the exact same moment:
+#### Option B — Synced PC Speakers + All Phones Together (`0 ms` Offset) *(Optional, Secure-Boot Safe)*
+Route Windows audio into a silent Microsoft-WHQL-signed virtual speaker first so AudioSync Hub can send timed packets to your phones **and** play matched, intentionally delayed audio back out of your real PC speakers at the exact same moment:
 
-- **On Windows 11 (Build 22000 or newer):**
-  1. Download **`AudioSync-PC-Speaker-Sync-Kit.zip`** from **[GitHub Releases](https://github.com/Parth-Chavan-15/AudioSync/releases/latest)** and extract it *(or open your cloned `AudioSync` repo folder)*.
-  2. Right-click inside that folder → **Open in Terminal** (or PowerShell) and run:
-     ```powershell
-     powershell -ExecutionPolicy Bypass -File .\setup-pc-speaker-sync.ps1
-     ```
-  3. Approve the single Administrator (UAC) prompt. The script automatically verifies exact **SHA-256 checksums** and the **SignPath Foundation** signature on the pre-bundled MIT-licensed driver, installs **`Virtual Audio Driver by MTT`** with zero manual wizard clicks, and opens **Windows Sound Settings**.
-  4. Under **Output**, select **`Virtual Audio Driver by MTT`** as your **Default Output Device**.
-  - *(To remove it cleanly anytime, run `powershell -ExecutionPolicy Bypass -File .\setup-pc-speaker-sync.ps1 -Uninstall`.)*
-
-- **On Windows 10:**
-  1. Install any free virtual loopback speaker such as **VB-Audio Virtual Cable** (`CABLE Input`) and set it as your **Windows Default Output Device** under **Windows Settings → System → Sound**.
-
-- **Start Synced Playback (Windows 10 & 11):**
-  - Click **`START AUDIO BROADCAST`** in AudioSync Hub — it detects **`Virtual Audio Driver by MTT`** (or `CABLE Input`) automatically and plays phase-locked audio through both your real PC speakers and every connected Android phone together.
-  - **Pro Tip for Gamers & Voice Calls (`Windows Volume Mixer`):** A tiny `45–250 ms` buffer is completely unnoticeable for music, YouTube, or movies across a room, but live competitive games or Discord voice chat feel best with instant zero-delay feedback. Leave **`Virtual Audio Driver by MTT`** as your Windows Default so browsers and Spotify fill the room across PC + phones, then open **Windows Settings → System → Sound → Volume mixer** and route just your game or voice app straight to your physical headset.
+1. **Install VB-Audio Virtual Cable *(Windows 10 & 11, Secure Boot Friendly)*:**
+   - Download **`VBCABLE_Driver_Pack46.zip`** directly from **[vb-audio.com/Cable](https://vb-audio.com/Cable/)** *(free donationware with official Microsoft Windows Hardware Compatibility signatures — zero Test-Mode or BIOS changes needed; AudioSync does not bundle it directly out of respect for its license)*.
+   - Extract the zip, right-click **`VBCABLE_Setup_x64.exe` → Run as administrator**, click **Install Driver**, and **reboot your PC once**.
+2. **Select `CABLE Input` as Default Output:**
+   - Open **Windows Settings → System → Sound → Output** and choose **`CABLE Input (VB-Audio Virtual Cable)`** *(or run `powershell -ExecutionPolicy Bypass -File .\scripts\setup-pc-speaker-sync.ps1` to verify/open Sound Settings automatically)*.
+3. **Start Synced Playback:**
+   - Click **`START AUDIO BROADCAST`** in AudioSync Hub — it detects **`CABLE Input`** automatically and plays phase-locked audio through both your real PC speakers and every connected Android phone together.
+   - **Pro Tip for Gamers & Voice Calls (`Windows Volume Mixer`):** A tiny `45–250 ms` buffer is completely unnoticeable for music, YouTube, or movies across a room, but live competitive games or Discord voice chat feel best with instant zero-delay feedback. Leave **`CABLE Input`** as your Windows Default so browsers and Spotify fill the room across PC + phones, then open **Windows Settings → System → Sound → Volume mixer** and route just your game or voice app straight to your physical headset.
 
 ---
 
@@ -346,14 +338,13 @@ Route Windows audio into a silent virtual speaker first so AudioSync Hub can sen
 ### Project Structure
 
 ```text
-AudioSync/                        # Main workspace
-├── .github/workflows/            # Automated Windows & Universal Android Release CI
-├── audio_hub/                    # Windows Desktop Hub (captures PC audio & hosts clock server)
-├── audio_node_mobile/            # Android Mobile App (discovers Hub, syncs clock & plays audio)
-├── sync_audio_engine/            # Shared audio framing, packet recovery & synchronization core
-├── drivers/virtual-audio-driver/ # Pre-bundled SignPath-signed MIT Windows 11 virtual audio driver
-├── scripts/                      # One-command dev bootstrap & automated driver setup helper
-└── assets/                       # Project branding assets
+AudioSync/                  # Main workspace
+├── .github/workflows/      # Automated Windows & Universal Android Release CI
+├── audio_hub/              # Windows Desktop Hub (captures PC audio & hosts clock server)
+├── audio_node_mobile/      # Android Mobile App (discovers Hub, syncs clock & plays audio)
+├── sync_audio_engine/      # Shared audio framing, packet recovery & synchronization core
+├── scripts/                # One-command dev bootstrap & PC speaker setup helper
+└── assets/                 # Project branding assets
 ```
 
 ### Prerequisites (Windows)
@@ -419,8 +410,8 @@ cargo run --package sync_audio_engine --bin client
 
 ## 🔐 Security & Verification
 
-- **Open Source & Clean CI Releases:** All source code lives transparently in this repository, and official release binaries (`AudioSync-Hub-Windows-Setup.exe`, `AudioSync-Hub-Windows-Portable.exe`, `AudioSync-Android-Universal.apk`, and `AudioSync-PC-Speaker-Sync-Kit.zip`) are compiled directly from public source on GitHub-hosted runners alongside a `SHA256SUMS.txt` manifest.
-- **Verified, Signed, Reversible PC Speaker Driver:** The optional PC speaker driver comes unmodified from open-source **`VirtualDrivers/Virtual-Audio-Driver` (`v25.7.14`, MIT + Microsoft MS-PL notice)**, carries valid **SignPath Foundation** Authenticode production signatures (requiring **zero** Windows Test-Signing or weakened security settings), is strictly checked for matching **SHA-256 hashes and signature validity** by `setup-pc-speaker-sync.ps1` before installation, and can be completely uninstalled anytime via `-Uninstall`.
+- **Open Source & Clean CI Releases:** All AudioSync source code lives transparently in this repository, and official release binaries (`AudioSync-Hub-Windows-Setup.exe`, `AudioSync-Hub-Windows-Portable.exe`, and `AudioSync-Android-Universal.apk`) are compiled directly from public source on GitHub-hosted runners alongside a `SHA256SUMS.txt` manifest.
+- **No Disabled Windows Security Required:** Windows 11 with Secure Boot blocks community/open-source kernel audio `.sys` drivers unless Test-Signing mode is turned on. AudioSync never asks you to enable `testsigning` or disable Secure Boot — optional PC-speaker mirroring uses official Microsoft WHQL-signed **VB-Audio Virtual Cable** directly from the author.
 - **Verify Downloads Locally:** Compare any downloaded release asset against `SHA256SUMS.txt`:
   ```powershell
   Get-FileHash .\AudioSync-Hub-Windows-Setup.exe -Algorithm SHA256
