@@ -337,4 +337,66 @@ mod tests {
         assert!(engine.started);
         assert_eq!(engine.underruns, 0);
     }
+
+    #[test]
+    fn fec_recovers_cleanly_after_sender_sequence_reset() {
+        let mut fec = FecReceiver::new();
+        let mut out = Vec::new();
+        let s0 = sine_stereo(160, 0, 440.0, 48_000);
+        let s1 = sine_stereo(160, 160, 440.0, 48_000);
+
+        // Simulate prior session reaching seq 50_000
+        fec.ingest(
+            &AudioPacket {
+                sequence_number: 50_000,
+                target_play_time: 5_000_000,
+                sample_rate: 48_000,
+                channels: 2,
+                primary_frames: 160,
+                primary_encoding: AudioEncoding::Pcm16,
+                primary_data: encode_pcm16(&s0),
+                fec_slices: vec![],
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+
+        // Hub restarts broadcast from seq 0; packet 1 drops, packet 2 arrives carrying seq-1 FEC
+        fec.ingest(
+            &AudioPacket {
+                sequence_number: 0,
+                target_play_time: 100_000,
+                sample_rate: 48_000,
+                channels: 2,
+                primary_frames: 160,
+                primary_encoding: AudioEncoding::Adpcm4,
+                primary_data: encode_adpcm4_stereo(&s0),
+                fec_slices: vec![],
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+
+        fec.ingest(
+            &AudioPacket {
+                sequence_number: 2,
+                target_play_time: 106_666,
+                sample_rate: 48_000,
+                channels: 2,
+                primary_frames: 160,
+                primary_encoding: AudioEncoding::Pcm16,
+                primary_data: encode_pcm16(&s0),
+                fec_slices: vec![FecSlice {
+                    seq_offset: 1,
+                    target_offset_us: 3_333,
+                    frames: 160,
+                    encoding: AudioEncoding::Adpcm4,
+                    data: encode_adpcm4_stereo(&s1),
+                }],
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 2, "Recovered seq 1 + primary seq 2 after sender reset");
+        assert_eq!(fec.drops_recovered, 1);
+    }
 }

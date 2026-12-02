@@ -10,7 +10,7 @@ use crossbeam_channel::{bounded, Receiver};
 use oboe::{
     AudioOutputCallback, AudioOutputStreamSafe, AudioStream, AudioStreamBase, AudioStreamBuilder,
     AudioStreamSafe, ContentType, DataCallbackResult, Error as OboeError, PerformanceMode,
-    SampleRateConversionQuality, SharingMode, Stereo, Usage,
+    SampleRateConversionQuality, SharingMode, Stereo, StreamState, Usage,
 };
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -23,7 +23,9 @@ use tokio::time::timeout;
 
 use sync_audio_engine::clock::{ClockState, MonoClock};
 use sync_audio_engine::fec::FecReceiver;
-use sync_audio_engine::net::{tune_std_udp_socket, tune_tokio_udp_socket, DSCP_EF_TOS};
+use sync_audio_engine::net::{
+    bind_reuse_udp_socket, tune_std_udp_socket, tune_tokio_udp_socket, DSCP_EF_TOS,
+};
 use sync_audio_engine::playout::PlayoutEngine;
 use sync_audio_engine::protocol::{AudioPacket, DecodedAudioFrame, SyncPing, SyncPong};
 
@@ -346,6 +348,14 @@ mod android_bridge {
             mcast_ref.is_some()
         );
 
+        let _ = env.call_static_method(
+            "com/parth/audionode/SyncForegroundService",
+            "start",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(&app_ctx)],
+        );
+        jni_clear_err(&mut env, "SyncForegroundService.start");
+
         *HELD_LOCKS.lock().unwrap() = Some(HeldLocks {
             wake_lock: wake_ref,
             wifi_lock: wifi_ref,
@@ -355,7 +365,6 @@ mod android_bridge {
 
     pub fn release_sync_locks() {
         let locks = HELD_LOCKS.lock().unwrap().take();
-        let Some(held) = locks else { return };
         let ctx_info = ndk_context::android_context();
         if ctx_info.vm().is_null() {
             return;
@@ -367,6 +376,30 @@ mod android_bridge {
             return;
         };
 
+        if !ctx_info.context().is_null() {
+            let raw_ctx = unsafe { JObject::from_raw(ctx_info.context().cast()) };
+            if let Ok(app_val) = env.call_method(
+                &raw_ctx,
+                "getApplicationContext",
+                "()Landroid/content/Context;",
+                &[],
+            ) {
+                if let Ok(app_ctx) = app_val.l() {
+                    if !app_ctx.is_null() {
+                        let _ = env.call_static_method(
+                            "com/parth/audionode/SyncForegroundService",
+                            "stop",
+                            "(Landroid/content/Context;)V",
+                            &[JValue::Object(&app_ctx)],
+                        );
+                    }
+                }
+            }
+            std::mem::forget(raw_ctx);
+            jni_clear_err(&mut env, "SyncForegroundService.stop");
+        }
+
+        let Some(held) = locks else { return };
         for opt in [&held.mcast_lock, &held.wifi_lock, &held.wake_lock] {
             if let Some(ref g) = opt {
                 if let Ok(is_held) =
@@ -532,6 +565,7 @@ fn release_android_sync_locks() {
 struct OboeCallbackState {
     engine: PlayoutEngine,
     play_flag: Arc<AtomicBool>,
+    stream_broken: Arc<AtomicBool>,
     clock_state: Arc<ClockState>,
     mono_clock: MonoClock,
     hw_filter: HwLatencyFilter,
@@ -599,7 +633,17 @@ impl AudioOutputCallback for OboeF32Callback {
         _audio_stream: &mut dyn AudioOutputStreamSafe,
         error: OboeError,
     ) {
-        eprintln!("OBOE ERROR (f32): {:?}", error);
+        eprintln!("OBOE ERROR (f32 before close): {:?}", error);
+        self.0.stream_broken.store(true, Ordering::Release);
+    }
+
+    fn on_error_after_close(
+        &mut self,
+        _audio_stream: &mut dyn AudioOutputStreamSafe,
+        error: OboeError,
+    ) {
+        eprintln!("OBOE ERROR (f32 after close): {:?}", error);
+        self.0.stream_broken.store(true, Ordering::Release);
     }
 
     fn on_audio_ready(
@@ -639,7 +683,17 @@ impl AudioOutputCallback for OboeI16Callback {
         _audio_stream: &mut dyn AudioOutputStreamSafe,
         error: OboeError,
     ) {
-        eprintln!("OBOE ERROR (i16): {:?}", error);
+        eprintln!("OBOE ERROR (i16 before close): {:?}", error);
+        self.0.stream_broken.store(true, Ordering::Release);
+    }
+
+    fn on_error_after_close(
+        &mut self,
+        _audio_stream: &mut dyn AudioOutputStreamSafe,
+        error: OboeError,
+    ) {
+        eprintln!("OBOE ERROR (i16 after close): {:?}", error);
+        self.0.stream_broken.store(true, Ordering::Release);
     }
 
     fn on_audio_ready(
@@ -673,9 +727,11 @@ impl AudioOutputCallback for OboeI16Callback {
 fn run_oboe_stream<F>(
     stream: &mut oboe::AudioStreamAsync<oboe::Output, F>,
     keepalive_flag: &AtomicBool,
-    init_tx: tokio::sync::oneshot::Sender<bool>,
+    stream_broken: &AtomicBool,
+    init_tx: &mut Option<tokio::sync::oneshot::Sender<bool>>,
     label: &str,
-) where
+) -> bool
+where
     F: AudioOutputCallback + Send,
 {
     let burst = stream.get_frames_per_burst().max(64);
@@ -694,15 +750,31 @@ fn run_oboe_stream<F>(
 
     if stream.request_start().is_err() {
         eprintln!("OBOE INIT: request_start failed ({})", label);
-        let _ = init_tx.send(false);
-        return;
+        return false;
     }
 
-    let _ = init_tx.send(true);
+    if let Some(tx) = init_tx.take() {
+        let _ = tx.send(true);
+    }
+
     while keepalive_flag.load(Ordering::Acquire) {
+        if stream_broken.load(Ordering::Acquire) {
+            eprintln!("OBOE WATCHDOG ({}): error callback triggered; restarting stream.", label);
+            break;
+        }
+        let st = stream.get_state();
+        if !matches!(
+            st,
+            StreamState::Started | StreamState::Starting | StreamState::Open
+        ) {
+            eprintln!("OBOE WATCHDOG ({}): unexpected state {:?}; restarting stream.", label, st);
+            break;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
+
     let _ = stream.request_stop();
+    true
 }
 
 #[cfg(target_os = "android")]
@@ -716,71 +788,121 @@ fn spawn_audio_thread(
     init_tx: tokio::sync::oneshot::Sender<bool>,
 ) {
     std::thread::spawn(move || {
-        let make_state = |rx: Receiver<DecodedAudioFrame>| OboeCallbackState {
-            engine: PlayoutEngine::new(rx, 48_000),
-            play_flag: play_flag.clone(),
-            clock_state: clock_state.clone(),
-            mono_clock,
-            hw_filter: HwLatencyFilter::new(12_000.0),
-            stats: stats.clone(),
-            callback_count: 0,
-        };
+        let mut init_tx_opt = Some(init_tx);
+        let mut consecutive_open_failures = 0u32;
 
-        let builder_f32 = AudioStreamBuilder::default()
-            .set_output()
-            .set_performance_mode(PerformanceMode::LowLatency)
-            .set_sharing_mode(SharingMode::Shared)
-            .set_usage(Usage::Media)
-            .set_content_type(ContentType::Music)
-            .set_channel_conversion_allowed(true)
-            .set_format_conversion_allowed(true)
-            .set_sample_rate_conversion_quality(SampleRateConversionQuality::Fastest)
-            .set_stereo()
-            .set_f32()
-            .set_callback(OboeF32Callback(make_state(pkt_rx.clone())));
+        while keepalive_flag.load(Ordering::Acquire) {
+            let stream_broken = Arc::new(AtomicBool::new(false));
+            let make_state = |rx: Receiver<DecodedAudioFrame>, broken: Arc<AtomicBool>| OboeCallbackState {
+                engine: PlayoutEngine::new(rx, 48_000),
+                play_flag: play_flag.clone(),
+                stream_broken: broken,
+                clock_state: clock_state.clone(),
+                mono_clock,
+                hw_filter: HwLatencyFilter::new(12_000.0),
+                stats: stats.clone(),
+                callback_count: 0,
+            };
 
-        if let Ok(mut stream) = builder_f32.open_stream() {
-            run_oboe_stream(&mut stream, &keepalive_flag, init_tx, "low-latency-f32");
-            return;
-        }
+            let mut started_once = false;
 
-        eprintln!("OBOE INIT: low-latency f32 failed; trying low-latency i16");
-        let builder_i16 = AudioStreamBuilder::default()
-            .set_output()
-            .set_performance_mode(PerformanceMode::LowLatency)
-            .set_sharing_mode(SharingMode::Shared)
-            .set_usage(Usage::Media)
-            .set_content_type(ContentType::Music)
-            .set_channel_conversion_allowed(true)
-            .set_format_conversion_allowed(true)
-            .set_sample_rate_conversion_quality(SampleRateConversionQuality::Fastest)
-            .set_stereo()
-            .set_i16()
-            .set_callback(OboeI16Callback(make_state(pkt_rx.clone())));
+            let builder_f32 = AudioStreamBuilder::default()
+                .set_output()
+                .set_performance_mode(PerformanceMode::LowLatency)
+                .set_sharing_mode(SharingMode::Shared)
+                .set_usage(Usage::Media)
+                .set_content_type(ContentType::Music)
+                .set_channel_conversion_allowed(true)
+                .set_format_conversion_allowed(true)
+                .set_sample_rate_conversion_quality(SampleRateConversionQuality::Fastest)
+                .set_stereo()
+                .set_f32()
+                .set_callback(OboeF32Callback(make_state(pkt_rx.clone(), stream_broken.clone())));
 
-        if let Ok(mut stream) = builder_i16.open_stream() {
-            run_oboe_stream(&mut stream, &keepalive_flag, init_tx, "low-latency-i16");
-            return;
-        }
+            if let Ok(mut stream) = builder_f32.open_stream() {
+                if run_oboe_stream(
+                    &mut stream,
+                    &keepalive_flag,
+                    &stream_broken,
+                    &mut init_tx_opt,
+                    "low-latency-f32",
+                ) {
+                    started_once = true;
+                }
+            } else {
+                eprintln!("OBOE INIT: low-latency f32 failed; trying low-latency i16");
+                let builder_i16 = AudioStreamBuilder::default()
+                    .set_output()
+                    .set_performance_mode(PerformanceMode::LowLatency)
+                    .set_sharing_mode(SharingMode::Shared)
+                    .set_usage(Usage::Media)
+                    .set_content_type(ContentType::Music)
+                    .set_channel_conversion_allowed(true)
+                    .set_format_conversion_allowed(true)
+                    .set_sample_rate_conversion_quality(SampleRateConversionQuality::Fastest)
+                    .set_stereo()
+                    .set_i16()
+                    .set_callback(OboeI16Callback(make_state(pkt_rx.clone(), stream_broken.clone())));
 
-        eprintln!("OBOE INIT: low-latency i16 failed; trying standard i16 fallback");
-        let builder_compat = AudioStreamBuilder::default()
-            .set_output()
-            .set_performance_mode(PerformanceMode::None)
-            .set_sharing_mode(SharingMode::Shared)
-            .set_usage(Usage::Media)
-            .set_content_type(ContentType::Music)
-            .set_channel_conversion_allowed(true)
-            .set_format_conversion_allowed(true)
-            .set_stereo()
-            .set_i16()
-            .set_callback(OboeI16Callback(make_state(pkt_rx)));
+                if let Ok(mut stream) = builder_i16.open_stream() {
+                    if run_oboe_stream(
+                        &mut stream,
+                        &keepalive_flag,
+                        &stream_broken,
+                        &mut init_tx_opt,
+                        "low-latency-i16",
+                    ) {
+                        started_once = true;
+                    }
+                } else {
+                    eprintln!("OBOE INIT: low-latency i16 failed; trying standard i16 fallback");
+                    let builder_compat = AudioStreamBuilder::default()
+                        .set_output()
+                        .set_performance_mode(PerformanceMode::None)
+                        .set_sharing_mode(SharingMode::Shared)
+                        .set_usage(Usage::Media)
+                        .set_content_type(ContentType::Music)
+                        .set_channel_conversion_allowed(true)
+                        .set_format_conversion_allowed(true)
+                        .set_stereo()
+                        .set_i16()
+                        .set_callback(OboeI16Callback(make_state(pkt_rx.clone(), stream_broken.clone())));
 
-        match builder_compat.open_stream() {
-            Ok(mut stream) => run_oboe_stream(&mut stream, &keepalive_flag, init_tx, "compat-i16"),
-            Err(e) => {
-                eprintln!("OBOE INIT: all open_stream attempts failed: {:?}", e);
-                let _ = init_tx.send(false);
+                    match builder_compat.open_stream() {
+                        Ok(mut stream) => {
+                            if run_oboe_stream(
+                                &mut stream,
+                                &keepalive_flag,
+                                &stream_broken,
+                                &mut init_tx_opt,
+                                "compat-i16",
+                            ) {
+                                started_once = true;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("OBOE INIT: all open_stream attempts failed: {:?}", e);
+                        }
+                    }
+                }
+            }
+
+            if !keepalive_flag.load(Ordering::Acquire) {
+                break;
+            }
+
+            if started_once {
+                consecutive_open_failures = 0;
+                std::thread::sleep(Duration::from_millis(120));
+            } else {
+                consecutive_open_failures += 1;
+                if consecutive_open_failures >= 5 {
+                    if let Some(tx) = init_tx_opt.take() {
+                        let _ = tx.send(false);
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(250));
             }
         }
     });
@@ -956,7 +1078,14 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
 
     acquire_android_sync_locks();
     let mono_clock = MonoClock::new();
-    let client_id = mono_clock.wall_epoch_us() ^ 0x4155_4449_4F53_594E;
+    let mut seed = mono_clock.wall_epoch_us()
+        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (&guard as *const _ as u64);
+    seed ^= seed >> 30;
+    seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    seed ^= seed >> 27;
+    seed = seed.wrapping_mul(0x94D0_49BB_1331_11EB);
+    let client_id = (seed ^ (seed >> 31)).max(1);
 
     let stats = Arc::new(NodeStats {
         client_id,
@@ -1120,13 +1249,23 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
     let listen_flag = state.is_connected.clone();
     let recv_stats = stats.clone();
     std::thread::spawn(move || {
-        let audio_socket = match std::net::UdpSocket::bind("0.0.0.0:8081") {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("AUDIO NET: bind :8081 failed: {e}");
-                return;
+        let mut bound = None;
+        for attempt in 0..20 {
+            match bind_reuse_udp_socket("0.0.0.0:8081") {
+                Ok(s) => {
+                    bound = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    if attempt == 19 {
+                        eprintln!("AUDIO NET: bind :8081 failed after retries: {e}");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-        };
+        }
+        let Some(audio_socket) = bound else { return };
 
         tune_std_udp_socket(&audio_socket, Some(1_048_576), None, Some(DSCP_EF_TOS));
         let _ = audio_socket.set_read_timeout(Some(Duration::from_millis(50)));
@@ -1153,19 +1292,20 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         }
     });
 
-    // BACKGROUND SYNC TASK: Closed-loop telemetry + RTT²-Weighted Centered OLS
+    // BACKGROUND SYNC TASK: Closed-loop telemetry + RTT²-Weighted Centered OLS + Auto-Recovery
     let sync_flag = state.is_connected.clone();
     let app_handle_bg = app_handle.clone();
-    let hub_addr = unicast_target;
+    let mut hub_addr = unicast_target;
 
     tokio::spawn(async move {
-        let ka_socket = match UdpSocket::bind("0.0.0.0:0").await {
+        let mut ka_socket = match UdpSocket::bind("0.0.0.0:0").await {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("SYNC TASK: bind failed: {e}");
                 return;
             }
         };
+        let _ = ka_socket.set_broadcast(true);
         tune_tokio_udp_socket(&ka_socket, Some(262_144), Some(262_144), Some(DSCP_EF_TOS));
 
         let mut buf = [0u8; 1024];
@@ -1176,6 +1316,7 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         let mut min_rtt_us = best_samples.iter().map(|s| s.0).fold(f64::MAX, f64::min);
         let mut smoothed_theta = init_theta;
         let mut diag_counter = 0u32;
+        let mut missed_pongs = 0u32;
 
         while sync_flag.load(Ordering::Acquire) {
             let t1 = mono_clock.local_now_us();
@@ -1189,12 +1330,31 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
             };
 
             if let Ok(bytes) = bincode::serialize(&ping) {
-                let _ = ka_socket.send_to(&bytes, &hub_addr).await;
+                let send_ok = ka_socket.send_to(&bytes, &hub_addr).await.is_ok();
+                if !send_ok || missed_pongs >= 8 {
+                    // Recover cleanly from Wi-Fi roam, sleep wake, or Hub restart on new IP
+                    if let Ok(fresh) = UdpSocket::bind("0.0.0.0:0").await {
+                        let _ = fresh.set_broadcast(true);
+                        tune_tokio_udp_socket(&fresh, Some(262_144), Some(262_144), Some(DSCP_EF_TOS));
+                        ka_socket = fresh;
+                    }
+                    for dest in build_discovery_targets() {
+                        let _ = ka_socket.send_to(&bytes, &dest).await;
+                    }
+                    let _ = ka_socket.send_to(&bytes, &hub_addr).await;
+                }
             }
 
-            if let Ok(Ok((len, _))) =
+            if let Ok(Ok((len, src))) =
                 timeout(Duration::from_millis(300), ka_socket.recv_from(&mut buf)).await
             {
+                missed_pongs = 0;
+                let fresh_hub = format!("{}:8080", src.ip());
+                if fresh_hub != hub_addr {
+                    eprintln!("SYNC RECOVERY: Hub migrated {} -> {}", hub_addr, fresh_hub);
+                    hub_addr = fresh_hub;
+                }
+
                 let t4 = mono_clock.local_now_us();
                 if let Ok(pong) = bincode::deserialize::<SyncPong>(&buf[..len]) {
                     stats
@@ -1208,7 +1368,7 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
                     if rtt < min_rtt_us {
                         min_rtt_us = rtt;
                     } else {
-                        min_rtt_us += 35.0;
+                        min_rtt_us += ((rtt - min_rtt_us) * 0.02).clamp(35.0, 500.0);
                     }
 
                     let rtt_limit = (min_rtt_us * 1.45 + 3_000.0).max(15_000.0);
@@ -1268,6 +1428,21 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
                             );
                         }
                     }
+                }
+            } else {
+                missed_pongs = missed_pongs.saturating_add(1);
+                if missed_pongs >= 10 {
+                    let _ = app_handle_bg.emit(
+                        "sync-update",
+                        SyncTelemetry {
+                            status: "Re-acquiring Hub...".to_string(),
+                            alpha: 1.0,
+                            theta: smoothed_theta,
+                            latency: 0.0,
+                            buffer_ms: stats.playout_buffer_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                            drops_recovered: stats.drops_recovered.load(Ordering::Relaxed),
+                        },
+                    );
                 }
             }
 

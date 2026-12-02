@@ -564,9 +564,10 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
         let _mmcss = MmcssGuard::boost_pro_audio();
         let _guard = ui_guard;
 
-        const MAX_FRAMES_PER_PACKET: usize = 160;
-        const SAMPLES_PER_PACKET: usize = MAX_FRAMES_PER_PACKET * 2;
-        const MAX_BUFFER_SLEW_PER_PKT_US: f64 = 3.0; // 900 µs/sec smooth slew — zero timeline gaps!
+        const FRAMES_SINGLE_HIFI: usize = 160;
+        const FRAMES_MULTI_HIFI: usize = 240; // 200 pps: lossless PCM16 + 1x FEC fits < 1280B MTU
+        const FRAMES_COMPACT_FEC: usize = 320; // 150 pps: ADPCM4 + 2x FEC fits < 1280B MTU
+        const MAX_BUFFER_SLEW_PER_PKT_US: f64 = 3.0; // ~900 µs/sec smooth slew — zero timeline gaps!
 
         let mut sequence_number: u64 = 0;
         let mut anchor_us: Option<f64> = None;
@@ -575,18 +576,48 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
         let mut client_snapshot: Vec<SocketAddr> = Vec::with_capacity(16);
         let mut fec_ring: VecDeque<SentHistorySlice> = VecDeque::with_capacity(4);
         let mut last_stats_emit_us: u64 = 0;
+        let mut carry_samples: Vec<f32> = Vec::with_capacity(FRAMES_COMPACT_FEC * 2);
 
         while consumer_flag.load(Ordering::Acquire) {
             match audio_rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(batch) => {
-                    let batch_frames = batch.samples.len() / 2;
-                    if batch_frames == 0 || batch.sample_rate == 0 {
+                    if batch.samples.len() < 2 || batch.sample_rate == 0 {
                         continue;
                     }
 
-                    let batch_dur_us =
-                        (batch_frames as f64 / batch.sample_rate as f64) * 1_000_000.0;
-                    let wall_start_us = batch.capture_end_us as f64 - batch_dur_us;
+                    if last_sample_rate != batch.sample_rate {
+                        carry_samples.clear();
+                    }
+                    carry_samples.extend_from_slice(&batch.samples);
+                    let carry_frames = carry_samples.len() / 2;
+
+                    let (client_count, drops_seen, now) = {
+                        let now = hub_clock.now_us();
+                        let mut map = clients.lock().unwrap();
+                        map.retain(|_, c| now.saturating_sub(c.last_seen_us) < 20_000_000);
+                        client_snapshot.clear();
+                        client_snapshot.extend(map.values().map(|c| c.audio_target));
+                        let drops = map.values().any(|c| c.drops_unrecovered > 2);
+                        (client_snapshot.len(), drops, now)
+                    };
+
+                    let use_compact_fec = client_count >= 3 || drops_seen;
+                    let frames_per_pkt = if use_compact_fec {
+                        FRAMES_COMPACT_FEC
+                    } else if client_count >= 2 {
+                        FRAMES_MULTI_HIFI
+                    } else {
+                        FRAMES_SINGLE_HIFI
+                    };
+                    let samples_per_pkt = frames_per_pkt * 2;
+                    let usable_len = (carry_samples.len() / samples_per_pkt) * samples_per_pkt;
+                    if usable_len == 0 {
+                        continue;
+                    }
+
+                    let carry_dur_us =
+                        (carry_frames as f64 / batch.sample_rate as f64) * 1_000_000.0;
+                    let wall_start_us = batch.capture_end_us as f64 - carry_dur_us;
 
                     let mut cur_anchor = match anchor_us {
                         Some(prev)
@@ -599,24 +630,10 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                     };
                     last_sample_rate = batch.sample_rate;
 
-                    let (client_count, drops_seen, now) = {
-                        let now = hub_clock.now_us();
-                        let mut map = clients.lock().unwrap();
-                        map.retain(|_, c| now.saturating_sub(c.last_seen_us) < 5_000_000);
-                        client_snapshot.clear();
-                        client_snapshot.extend(map.values().map(|c| c.audio_target));
-                        let drops = map.values().any(|c| c.drops_unrecovered > 2);
-                        (client_snapshot.len(), drops, now)
-                    };
-
-                    let use_compact_fec = client_count >= 3 || drops_seen;
                     let goal_buffer_us = target_buffer_us.load(Ordering::Acquire) as f64;
 
-                    for chunk in batch.samples.chunks(SAMPLES_PER_PACKET) {
+                    for chunk in carry_samples[..usable_len].chunks_exact(samples_per_pkt) {
                         let chunk_frames = chunk.len() / 2;
-                        if chunk_frames == 0 {
-                            continue;
-                        }
 
                         // Slew playout lookahead smoothly (±3 µs per 3.33 ms packet = ±900 ppm)
                         let diff = goal_buffer_us - smoothed_buffer_us;
@@ -675,8 +692,11 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                             };
 
                             if let Ok(bytes) = bincode::serialize(&packet) {
-                                for addr in &client_snapshot {
-                                    let _ = socket.send_to(&bytes, *addr);
+                                let n = client_snapshot.len();
+                                let start_idx = (sequence_number as usize) % n;
+                                for offset in 0..n {
+                                    let addr = client_snapshot[(start_idx + offset) % n];
+                                    let _ = socket.send_to(&bytes, addr);
                                 }
                             }
                         }
@@ -695,6 +715,8 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                         cur_anchor +=
                             (chunk_frames as f64 / batch.sample_rate as f64) * 1_000_000.0;
                     }
+
+                    carry_samples.drain(..usable_len);
 
                     if now.saturating_sub(last_stats_emit_us) >= 1_000_000 {
                         last_stats_emit_us = now;
@@ -715,6 +737,7 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                 }
 
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    carry_samples.clear();
                     anchor_us = None;
                 }
 

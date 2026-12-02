@@ -59,7 +59,7 @@ function App() {
     <div style={{ backgroundColor: "#0A0A0A", color: "#E0E0E0", minHeight: "100vh", display: "flex", flexDirection: "column", padding: "20px", fontFamily: "sans-serif" }}>
       <div style={{ textAlign: "center", marginTop: "40px", marginBottom: "36px" }}>
         <h1 style={{ margin: 0, color: "#FFFFFF", fontSize: "32px" }}>Audio Node</h1>
-        <p style={{ color: "#4CAF50", marginTop: "5px", fontWeight: "bold", fontSize: "13px" }}>AUTOMATIC SINGLE-SPEAKER SYNC</p>
+        <p style={{ color: "#4CAF50", marginTop: "5px", fontWeight: "bold", fontSize: "13px" }}>AUTOMATIC MULTI-SPEAKER SYNC</p>
       </div>
 
       <div style={{ backgroundColor: "#1A1A1A", padding: "24px", borderRadius: "16px", boxShadow: "0 8px 16px rgba(0,0,0,0.5)", marginBottom: "30px" }}>

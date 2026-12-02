@@ -39,7 +39,11 @@ impl FecReceiver {
         out.clear();
 
         if let Some(prev_hi) = self.highest_seq {
-            if packet.sequence_number > prev_hi + 1 {
+            if packet.sequence_number.saturating_add(128) < prev_hi {
+                // Sender restarted or capture reset its sequence counter: reset FEC history cleanly.
+                self.recent_seqs.clear();
+                self.highest_seq = None;
+            } else if packet.sequence_number > prev_hi + 1 {
                 // Count any missed sequences between prev_hi and packet.sequence_number,
                 // then subtract any recovered via inline FEC slices below.
                 let gap = (packet.sequence_number - prev_hi - 1) as u32;

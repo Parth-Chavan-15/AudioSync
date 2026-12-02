@@ -47,7 +47,7 @@ function App() {
         const next = { ...prev };
         let changed = false;
         for (const [id, data] of Object.entries(next)) {
-          if (now - data.ui_ts > 3500) {
+          if (now - data.ui_ts > 8000) {
             delete next[Number(id)];
             changed = true;
           }
