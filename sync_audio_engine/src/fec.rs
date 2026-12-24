@@ -33,6 +33,12 @@ impl FecReceiver {
         self.recent_seqs.push_back(seq);
     }
 
+    /// Clears sequence tracking history (e.g., on sender restart or `stream_epoch` advance).
+    pub fn reset(&mut self) {
+        self.recent_seqs.clear();
+        self.highest_seq = None;
+    }
+
     /// Decodes the packet's embedded backup slices (oldest-first) for any missing sequences, then
     /// decodes the primary slice itself. Duplicate sequences are skipped automatically.
     pub fn ingest(&mut self, packet: &AudioPacket, out: &mut Vec<DecodedAudioFrame>) {
@@ -43,8 +49,7 @@ impl FecReceiver {
                 packet.sequence_number < 16 && packet.sequence_number.saturating_add(16) < prev_hi;
             if is_short_restart || packet.sequence_number.saturating_add(128) < prev_hi {
                 // Sender restarted or capture reset its sequence counter: reset FEC history cleanly.
-                self.recent_seqs.clear();
-                self.highest_seq = None;
+                self.reset();
             } else if packet.sequence_number > prev_hi + 1 {
                 // Count any missed sequences between prev_hi and packet.sequence_number,
                 // then subtract any recovered via inline FEC slices below.

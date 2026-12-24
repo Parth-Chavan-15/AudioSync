@@ -5,7 +5,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 #[cfg(not(target_os = "android"))]
 use cpal::SampleFormat;
-use crossbeam_channel::{bounded, Receiver};
+use crossbeam_channel::{bounded, Receiver, Sender};
 #[cfg(target_os = "android")]
 use oboe::{
     AudioOutputCallback, AudioOutputStreamSafe, AudioStream, AudioStreamBase, AudioStreamBuilder,
@@ -13,24 +13,28 @@ use oboe::{
     SampleRateConversionQuality, SharingMode, Stereo, StreamState, Usage,
 };
 use serde::Serialize;
-use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-#[cfg(target_os = "android")]
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{command, AppHandle, Emitter, Manager, State};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
+use sync_audio_engine::broadcaster::{AdaptiveController, ConnectedClientTable, PacketEncoderSession};
 use sync_audio_engine::clock::{ClockState, MonoClock};
 use sync_audio_engine::fec::FecReceiver;
 use sync_audio_engine::net::{
     bind_reuse_udp_socket, tune_std_udp_socket, tune_tokio_udp_socket, DSCP_EF_TOS,
 };
 use sync_audio_engine::playout::PlayoutEngine;
-use sync_audio_engine::protocol::{AudioPacket, DecodedAudioFrame, SyncPing, SyncPong};
+use sync_audio_engine::protocol::{
+    clamp_hub_name, AudioPacket, DecodedAudioFrame, HubRole, SyncPing, SyncPong, WirePacket,
+    PROTOCOL_VERSION,
+};
+use sync_audio_engine::receiver::{
+    speaker_time_for_trim, HubDirectory, NodeClockEstimator, PacketAccept, StreamGuard,
+};
 
 #[derive(Clone, Serialize)]
 struct SyncTelemetry {
@@ -41,12 +45,73 @@ struct SyncTelemetry {
     buffer_ms: f64,
     drops_recovered: u32,
     rms: f32,
+    hub_id: u64,
+    hub_name: String,
+    hub_role: Option<HubRole>,
+    trim_us: i32,
+    active_clients: u16,
+}
+
+#[derive(Clone, Serialize)]
+struct HubSummaryUi {
+    hub_id: u64,
+    hub_name: String,
+    hub_role: HubRole,
+    ip: String,
+    stream_epoch: u64,
+    active_clients: u16,
+    buffer_ms: f64,
+    trim_us: i32,
+}
+
+#[derive(Clone, Serialize)]
+struct HubClientView {
+    id: u64,
+    ip: String,
+    drops_recovered: u32,
+    drops_unrecovered: u32,
+    underruns: u32,
+    headroom_ms: f64,
+    late: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct HubTelemetry {
+    is_broadcasting: bool,
+    mode: String,
+    hub_id: u64,
+    hub_name: String,
+    active_clients: usize,
+    buffer_ms: f64,
+    trim_us: i32,
+    rms: f32,
+    drm_silence_detected: bool,
+    clients: Vec<HubClientView>,
+    status: String,
+}
+
+#[derive(Clone, Serialize)]
+struct DeviceCapabilities {
+    is_android: bool,
+    android_sdk: i32,
+    supports_playback_capture: bool,
+    supports_mic_capture: bool,
+    default_hub_name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveRole {
+    Idle,
+    Node,
+    Hub,
 }
 
 struct SessionControl {
+    role: ActiveRole,
     active_cancel: Option<Arc<AtomicBool>>,
     is_connecting: bool,
     is_connected: bool,
+    hub_trim_us: Option<Arc<AtomicI32>>,
 }
 
 struct AppState {
@@ -60,6 +125,7 @@ struct NodeStats {
     drops_unrecovered: AtomicU32,
     queue_headroom_us: AtomicI32,
     playout_buffer_us: AtomicU32,
+    trim_us: AtomicI32,
     rms_bits: AtomicU32,
 }
 
@@ -80,12 +146,15 @@ impl Drop for ConnectGuard {
                     .as_ref()
                     .is_some_and(|f| Arc::ptr_eq(f, &self.session_flag))
                 {
+                    ctrl.role = ActiveRole::Idle;
                     ctrl.active_cancel = None;
                     ctrl.is_connecting = false;
                     ctrl.is_connected = false;
+                    ctrl.hub_trim_us = None;
                 }
             }
             clear_active_session_if_matches(&self.session_flag);
+            clear_hub_pcm_sink();
             release_android_sync_locks();
             let _ = self.app_handle.emit("connection-state", false);
         }
@@ -147,7 +216,6 @@ impl HwLatencyFilter {
             if self.from_seed && (measured_us - self.estimate_us).abs() > 8_000.0 {
                 self.diverge_streak += 1;
                 if self.diverge_streak >= 6 {
-                    // Reopened onto a different audio route (e.g., speaker <-> Bluetooth).
                     self.estimate_us = self.estimate_us * 0.75 + measured_us * 0.25;
                 } else {
                     self.estimate_us = self.estimate_us * 0.9995 + measured_us * 0.0005;
@@ -174,51 +242,6 @@ impl HwLatencyFilter {
     }
 }
 
-/// Inverse-RTT-squared weighted centroid & linear regression over lowest-RTT cleaned samples.
-/// Returns `(w_mean_x, w_mean_y, slope_m)`.
-fn weighted_ols(clean: &[(f64, f64, f64)], allow_slope: bool) -> (f64, f64, f64) {
-    let mut sum_w = 0.0_f64;
-    let mut sum_wx = 0.0_f64;
-    let mut sum_wy = 0.0_f64;
-
-    for &(rtt_us, x, y) in clean {
-        let rtt_ms = (rtt_us * 1e-3).max(0.2);
-        let w = 1.0 / ((rtt_ms + 1.0) * (rtt_ms + 1.0));
-        sum_w += w;
-        sum_wx += w * x;
-        sum_wy += w * y;
-    }
-
-    if sum_w <= 1e-12 {
-        return (0.0, 0.0, 0.0);
-    }
-
-    let mean_x = sum_wx / sum_w;
-    let mean_y = sum_wy / sum_w;
-
-    if !allow_slope {
-        return (mean_x, mean_y, 0.0);
-    }
-
-    let mut sum_wxx = 0.0_f64;
-    let mut sum_wxy = 0.0_f64;
-    for &(rtt_us, x, y) in clean {
-        let rtt_ms = (rtt_us * 1e-3).max(0.2);
-        let w = 1.0 / ((rtt_ms + 1.0) * (rtt_ms + 1.0));
-        let cx = x - mean_x;
-        let cy = y - mean_y;
-        sum_wxx += w * cx * cx;
-        sum_wxy += w * cx * cy;
-    }
-
-    let m = if sum_wxx > 1e-3 {
-        (sum_wxy / sum_wxx).clamp(-0.0003, 0.0003)
-    } else {
-        0.0
-    };
-    (mean_x, mean_y, m)
-}
-
 fn compute_v4_broadcast_and_gateway(ip: Ipv4Addr, prefix_len: u8) -> (Ipv4Addr, Ipv4Addr) {
     let ip_u32 = u32::from(ip);
     let mask = if prefix_len == 0 || prefix_len > 32 {
@@ -236,14 +259,15 @@ fn compute_v4_broadcast_and_gateway(ip: Ipv4Addr, prefix_len: u8) -> (Ipv4Addr, 
 
 #[cfg(target_os = "android")]
 mod android_bridge {
-    use super::{compute_v4_broadcast_and_gateway, AppState, SyncTelemetry};
-    use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
-    use jni::sys::jint;
+    use super::{compute_v4_broadcast_and_gateway, ActiveRole, AppState, SyncTelemetry};
+    use jni::objects::{GlobalRef, JClass, JFloatArray, JObject, JString, JValue};
+    use jni::sys::{jboolean, jint};
     use jni::{JNIEnv, JavaVM};
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use tauri::{AppHandle, Emitter, Manager};
+    use tokio::sync::oneshot;
 
     struct HeldLocks {
         wake_lock: Option<GlobalRef>,
@@ -255,7 +279,10 @@ mod android_bridge {
     static FGS_STARTED: AtomicBool = AtomicBool::new(false);
     pub static AUDIO_MUTED_BY_FOCUS: AtomicBool = AtomicBool::new(false);
     pub static AUDIO_DUCKED_BY_FOCUS: AtomicBool = AtomicBool::new(false);
+    pub static DRM_SILENCE_ACTIVE: AtomicBool = AtomicBool::new(false);
     static ACTIVE_SESSION: Mutex<Option<(Arc<AtomicBool>, AppHandle)>> = Mutex::new(None);
+    static CAPTURE_CONSENT_TX: Mutex<Option<oneshot::Sender<Result<(), String>>>> = Mutex::new(None);
+    static HUB_PCM_TX: Mutex<Option<crossbeam_channel::Sender<(Vec<f32>, u32)>>> = Mutex::new(None);
 
     pub fn set_active_session(flag: Arc<AtomicBool>, app: AppHandle) {
         *ACTIVE_SESSION.lock().unwrap() = Some((flag, app));
@@ -266,6 +293,78 @@ mod android_bridge {
         if slot.as_ref().is_some_and(|(f, _)| Arc::ptr_eq(f, flag)) {
             *slot = None;
         }
+    }
+
+    pub fn set_hub_pcm_sink(tx: crossbeam_channel::Sender<(Vec<f32>, u32)>) {
+        DRM_SILENCE_ACTIVE.store(false, Ordering::Release);
+        *HUB_PCM_TX.lock().unwrap() = Some(tx);
+    }
+
+    pub fn clear_hub_pcm_sink() {
+        DRM_SILENCE_ACTIVE.store(false, Ordering::Release);
+        *HUB_PCM_TX.lock().unwrap() = None;
+    }
+
+    pub fn request_capture_consent(mode: &str) -> Result<oneshot::Receiver<Result<(), String>>, String> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut slot = CAPTURE_CONSENT_TX.lock().unwrap();
+            *slot = Some(tx);
+        }
+
+        let ctx_info = ndk_context::android_context();
+        if ctx_info.vm().is_null() {
+            return Err("Android JNI VM unavailable.".to_string());
+        }
+        let Ok(vm) = (unsafe { JavaVM::from_raw(ctx_info.vm().cast()) }) else {
+            return Err("Failed to attach Android VM.".to_string());
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return Err("Failed to attach JNI thread.".to_string());
+        };
+        let jmode = env.new_string(mode).map_err(|e| e.to_string())?;
+        let res = env.call_static_method(
+            "com/parth/audionode/MainActivity",
+            "requestHubCapture",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&jmode)],
+        );
+        if res.is_err() {
+            jni_clear_err(&mut env, "MainActivity.requestHubCapture");
+            let _ = CAPTURE_CONSENT_TX.lock().unwrap().take();
+            return Err("Failed to invoke Android capture consent prompt.".to_string());
+        }
+        Ok(rx)
+    }
+
+    pub fn query_device_info() -> (i32, String) {
+        let ctx_info = ndk_context::android_context();
+        if ctx_info.vm().is_null() {
+            return (29, "Android Hub".to_string());
+        }
+        let Ok(vm) = (unsafe { JavaVM::from_raw(ctx_info.vm().cast()) }) else {
+            return (29, "Android Hub".to_string());
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return (29, "Android Hub".to_string());
+        };
+        let sdk = env
+            .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")
+            .and_then(|v| v.i())
+            .unwrap_or(29);
+        let model = env
+            .get_static_field("android/os/Build", "MODEL", "Ljava/lang/String;")
+            .and_then(|v| v.l())
+            .ok()
+            .and_then(|obj| {
+                let jstr: JString = obj.into();
+                let s: Option<String> = env.get_string(&jstr).ok().map(Into::into);
+                s
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Android Hub".to_string());
+        jni_clear_err(&mut env, "query_device_info");
+        (sdk, model)
     }
 
     fn jni_clear_err(env: &mut JNIEnv<'_>, label: &str) {
@@ -307,7 +406,6 @@ mod android_bridge {
             return;
         };
 
-        // Release any prior locks before acquiring fresh ones so rapid reconnects never leak.
         release_held_locks_only(&mut env);
 
         let raw_ctx = unsafe { JObject::from_raw(ctx_info.context().cast()) };
@@ -342,7 +440,7 @@ mod android_bridge {
         let mut wifi_ref: Option<GlobalRef> = None;
         let mut mcast_ref: Option<GlobalRef> = None;
 
-        // 1. PARTIAL_WAKE_LOCK via PowerManager (indefinite until explicitly released)
+        // 1. PARTIAL_WAKE_LOCK via PowerManager
         if let Ok(svc_name) = env.new_string("power") {
             if let Ok(pm_val) = env.call_method(
                 &app_ctx,
@@ -381,7 +479,7 @@ mod android_bridge {
         }
         jni_clear_err(&mut env, "PowerManager");
 
-        // 2. WifiLock (WIFI_MODE_FULL_LOW_LATENCY = 4 on API 29+, HIGH_PERF = 3 older) + MulticastLock
+        // 2. WifiLock + MulticastLock
         if let Ok(svc_name) = env.new_string("wifi") {
             if let Ok(wm_val) = env.call_method(
                 &app_ctx,
@@ -444,14 +542,6 @@ mod android_bridge {
         }
         jni_clear_err(&mut env, "WifiManager");
 
-        eprintln!(
-            "ANDROID LOCKS: sdk={} wake={} wifi={} mcast={}",
-            sdk_int,
-            wake_ref.is_some(),
-            wifi_ref.is_some(),
-            mcast_ref.is_some()
-        );
-
         *HELD_LOCKS.lock().unwrap() = Some(HeldLocks {
             wake_lock: wake_ref,
             wifi_lock: wifi_ref,
@@ -494,6 +584,10 @@ mod android_bridge {
         } else {
             jni_clear_err(&mut env, "SyncForegroundService.start getApplicationContext");
         }
+    }
+
+    pub fn mark_hub_fgs_active() {
+        FGS_STARTED.store(true, Ordering::Release);
     }
 
     pub fn release_sync_locks() {
@@ -539,8 +633,10 @@ mod android_bridge {
 
     fn stop_active_session_from_system(reason: &str) {
         let active = ACTIVE_SESSION.lock().unwrap().take();
+        clear_hub_pcm_sink();
         if let Some((flag, app)) = active {
             flag.store(false, Ordering::Release);
+            let mut was_hub = false;
             if let Some(state) = app.try_state::<AppState>() {
                 let mut ctrl = state.session.lock().unwrap();
                 if ctrl
@@ -548,25 +644,37 @@ mod android_bridge {
                     .as_ref()
                     .is_some_and(|f| Arc::ptr_eq(f, &flag))
                 {
+                    was_hub = ctrl.role == ActiveRole::Hub;
+                    ctrl.role = ActiveRole::Idle;
                     ctrl.active_cancel = None;
                     ctrl.is_connecting = false;
                     ctrl.is_connected = false;
+                    ctrl.hub_trim_us = None;
                 }
             }
             release_sync_locks();
             let _ = app.emit("connection-state", false);
-            let _ = app.emit(
-                "sync-update",
-                SyncTelemetry {
-                    status: reason.to_string(),
-                    alpha: 1.0,
-                    theta: 0.0,
-                    latency: 0.0,
-                    buffer_ms: 100.0,
-                    drops_recovered: 0,
-                    rms: 0.0,
-                },
-            );
+            if was_hub {
+                let _ = app.emit("hub-error", reason.to_string());
+            } else {
+                let _ = app.emit(
+                    "sync-update",
+                    SyncTelemetry {
+                        status: reason.to_string(),
+                        alpha: 1.0,
+                        theta: 0.0,
+                        latency: 0.0,
+                        buffer_ms: 100.0,
+                        drops_recovered: 0,
+                        rms: 0.0,
+                        hub_id: 0,
+                        hub_name: String::new(),
+                        hub_role: None,
+                        trim_us: 0,
+                        active_clients: 0,
+                    },
+                );
+            }
         } else {
             release_sync_locks();
         }
@@ -580,20 +688,16 @@ mod android_bridge {
     ) {
         match focus_change {
             1 => {
-                // AUDIOFOCUS_GAIN
                 AUDIO_MUTED_BY_FOCUS.store(false, Ordering::Release);
                 AUDIO_DUCKED_BY_FOCUS.store(false, Ordering::Release);
             }
             -3 => {
-                // AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
                 AUDIO_DUCKED_BY_FOCUS.store(true, Ordering::Release);
             }
             -2 => {
-                // AUDIOFOCUS_LOSS_TRANSIENT
                 AUDIO_MUTED_BY_FOCUS.store(true, Ordering::Release);
             }
             -1 => {
-                // AUDIOFOCUS_LOSS
                 AUDIO_MUTED_BY_FOCUS.store(true, Ordering::Release);
                 stop_active_session_from_system("Paused: Another app took audio focus");
             }
@@ -608,6 +712,108 @@ mod android_bridge {
     ) {
         AUDIO_MUTED_BY_FOCUS.store(true, Ordering::Release);
         stop_active_session_from_system("Paused: Headphones unplugged");
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_parth_audionode_MainActivity_nativeOnCaptureConsentResult(
+        mut env: JNIEnv,
+        _class: JClass,
+        granted: jboolean,
+        _mode: JString,
+        error: JString,
+    ) {
+        let tx = CAPTURE_CONSENT_TX.lock().unwrap().take();
+        let Some(tx) = tx else { return };
+        if granted != 0 {
+            FGS_STARTED.store(true, Ordering::Release);
+            let _ = tx.send(Ok(()));
+        } else {
+            let msg = if !error.is_null() {
+                env.get_string(&error)
+                    .map(Into::into)
+                    .unwrap_or_else(|_| "Capture permission denied.".to_string())
+            } else {
+                "Capture permission denied.".to_string()
+            };
+            let _ = tx.send(Err(msg));
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_parth_audionode_AudioCaptureEngine_nativeOnCapturedPcm(
+        env: JNIEnv,
+        _class: JClass,
+        samples: JFloatArray,
+        count: jint,
+        sample_rate: jint,
+        channels: jint,
+    ) {
+        let n = (count.max(0) as usize).min(16384);
+        if n == 0 || sample_rate <= 0 || channels <= 0 {
+            return;
+        }
+        let tx_opt = HUB_PCM_TX.lock().unwrap().clone();
+        let Some(tx) = tx_opt else { return };
+
+        let mut raw = vec![0.0_f32; n];
+        if env.get_float_array_region(&samples, 0, &mut raw).is_err() {
+            return;
+        }
+
+        let ch = channels as usize;
+        let frames = n / ch;
+        if frames == 0 {
+            return;
+        }
+        let stereo = if ch == 2 {
+            raw.truncate(frames * 2);
+            raw
+        } else if ch == 1 {
+            let mut out = Vec::with_capacity(frames * 2);
+            for &s in &raw[..frames] {
+                out.push(s);
+                out.push(s);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(frames * 2);
+            for f in 0..frames {
+                let base = f * ch;
+                out.push(raw[base]);
+                out.push(raw[base + 1]);
+            }
+            out
+        };
+        let _ = tx.try_send((stereo, sample_rate as u32));
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_parth_audionode_AudioCaptureEngine_nativeOnDrmSilenceDetected(
+        _env: JNIEnv,
+        _class: JClass,
+        active: jboolean,
+    ) {
+        let flag = active != 0;
+        DRM_SILENCE_ACTIVE.store(flag, Ordering::Release);
+        if let Some((_, app)) = ACTIVE_SESSION.lock().unwrap().as_ref() {
+            let _ = app.emit("drm-warning", flag);
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_parth_audionode_AudioCaptureEngine_nativeOnCaptureError(
+        mut env: JNIEnv,
+        _class: JClass,
+        message: JString,
+    ) {
+        let msg: String = if !message.is_null() {
+            env.get_string(&message)
+                .map(Into::into)
+                .unwrap_or_else(|_| "Audio capture stopped.".to_string())
+        } else {
+            "Audio capture stopped.".to_string()
+        };
+        stop_active_session_from_system(&msg);
     }
 
     /// Enumerates all non-cellular IPv4 LAN / Wi-Fi / SoftAP Hotspot / USB-tether discovery targets
@@ -733,7 +939,6 @@ mod android_bridge {
                     continue;
                 }
 
-                // Prefer real OS-reported directed broadcast from InterfaceAddress.getBroadcast()
                 if let Ok(bcast_obj) = env
                     .call_method(&if_addr, "getBroadcast", "()Ljava/net/InetAddress;", &[])
                     .and_then(|v| v.l())
@@ -823,6 +1028,29 @@ fn clear_active_session_if_matches(flag: &Arc<AtomicBool>) {
     let _ = flag;
 }
 
+fn set_hub_pcm_sink(tx: Sender<(Vec<f32>, u32)>) {
+    #[cfg(target_os = "android")]
+    android_bridge::set_hub_pcm_sink(tx);
+    #[cfg(not(target_os = "android"))]
+    let _ = tx;
+}
+
+fn clear_hub_pcm_sink() {
+    #[cfg(target_os = "android")]
+    android_bridge::clear_hub_pcm_sink();
+}
+
+fn is_drm_silence_active() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android_bridge::DRM_SILENCE_ACTIVE.load(Ordering::Acquire)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "android")]
 struct OboeCallbackState {
     engine: PlayoutEngine,
@@ -856,7 +1084,9 @@ impl OboeCallbackState {
                 .store(hw_latency_us.to_bits(), Ordering::Release);
             self.hw_settled.store(true, Ordering::Release);
         }
-        Some(self.clock_state.master_now_us(&self.mono_clock) + hw_latency_us)
+        let master_now = self.clock_state.master_now_us(&self.mono_clock);
+        let trim_us = self.stats.trim_us.load(Ordering::Relaxed);
+        Some(speaker_time_for_trim(master_now, hw_latency_us, trim_us))
     }
 
     fn publish_stats(&mut self, stream: &dyn AudioOutputStreamSafe) {
@@ -1302,6 +1532,18 @@ fn write_output_frame_i16(data: &mut [i16], out_ch: usize, frame_idx: usize, l: 
 }
 
 #[cfg(not(target_os = "android"))]
+#[inline]
+fn cpal_hw_latency_us(info: &cpal::OutputCallbackInfo, frames: usize, out_rate: u32) -> f64 {
+    let fallback = ((frames.max(256) as f64 / out_rate.max(8000) as f64) * 1_000_000.0)
+        .clamp(5_000.0, 80_000.0);
+    info.timestamp()
+        .playback
+        .duration_since(&info.timestamp().callback)
+        .map(|d| (d.as_micros() as f64).clamp(2_000.0, 250_000.0))
+        .unwrap_or(fallback)
+}
+
+#[cfg(not(target_os = "android"))]
 fn spawn_audio_thread(
     play_flag: Arc<AtomicBool>,
     keepalive_flag: Arc<AtomicBool>,
@@ -1331,12 +1573,18 @@ fn spawn_audio_thread(
         let stream_result = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
                 &stream_config,
-                move |data: &mut [f32], _| {
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
                     let connected = play_flag.load(Ordering::Acquire);
-                    let master_now = clock_state.master_now_us(&mono_clock);
                     let frames = data.len() / out_ch;
+                    let hw_us = cpal_hw_latency_us(info, frames, out_rate);
+                    let trim_us = stats.trim_us.load(Ordering::Relaxed);
+                    let speaker_now = speaker_time_for_trim(
+                        clock_state.master_now_us(&mono_clock),
+                        hw_us,
+                        trim_us,
+                    );
                     let mut sum_sq = 0.0_f32;
-                    engine.render(frames, connected, master_now, |idx, l, r| {
+                    engine.render(frames, connected, speaker_now, |idx, l, r| {
                         sum_sq += l * l + r * r;
                         write_output_frame_f32(data, out_ch, idx, l, r);
                     });
@@ -1352,12 +1600,18 @@ fn spawn_audio_thread(
             ),
             SampleFormat::I16 => device.build_output_stream(
                 &stream_config,
-                move |data: &mut [i16], _| {
+                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
                     let connected = play_flag.load(Ordering::Acquire);
-                    let master_now = clock_state.master_now_us(&mono_clock);
                     let frames = data.len() / out_ch;
+                    let hw_us = cpal_hw_latency_us(info, frames, out_rate);
+                    let trim_us = stats.trim_us.load(Ordering::Relaxed);
+                    let speaker_now = speaker_time_for_trim(
+                        clock_state.master_now_us(&mono_clock),
+                        hw_us,
+                        trim_us,
+                    );
                     let mut sum_sq = 0.0_f32;
-                    engine.render(frames, connected, master_now, |idx, l, r| {
+                    engine.render(frames, connected, speaker_now, |idx, l, r| {
                         sum_sq += l * l + r * r;
                         write_output_frame_i16(data, out_ch, idx, l, r);
                     });
@@ -1390,6 +1644,82 @@ fn spawn_audio_thread(
             std::thread::sleep(Duration::from_millis(100));
         }
     });
+}
+
+#[cfg(not(target_os = "android"))]
+fn spawn_desktop_mic_capture(
+    keepalive_flag: Arc<AtomicBool>,
+    pcm_tx: Sender<(Vec<f32>, u32)>,
+) -> Result<(), String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| "No microphone/input device found on this system.".to_string())?;
+    let supported = device
+        .default_input_config()
+        .map_err(|e| format!("Failed to query input audio format: {e}"))?;
+    let sample_format = supported.sample_format();
+    let cfg: cpal::StreamConfig = supported.into();
+    let in_ch = cfg.channels.max(1) as usize;
+    let in_rate = cfg.sample_rate.0;
+
+    std::thread::spawn(move || {
+        fn convert_to_stereo(src: &[f32], in_ch: usize) -> Vec<f32> {
+            let frames = src.len() / in_ch;
+            let mut out = Vec::with_capacity(frames * 2);
+            for f in 0..frames {
+                let base = f * in_ch;
+                let l = src[base];
+                let r = if in_ch >= 2 { src[base + 1] } else { l };
+                out.push(l);
+                out.push(r);
+            }
+            out
+        }
+
+        let stream_res = match sample_format {
+            SampleFormat::F32 => {
+                let tx_f32 = pcm_tx.clone();
+                device.build_input_stream(
+                    &cfg,
+                    move |data: &[f32], _| {
+                        let stereo = convert_to_stereo(data, in_ch);
+                        if !stereo.is_empty() {
+                            let _ = tx_f32.try_send((stereo, in_rate));
+                        }
+                    },
+                    |err| eprintln!("DESKTOP MIC CAPTURE ERR: {err}"),
+                    None,
+                )
+            }
+            SampleFormat::I16 => {
+                let tx_i16 = pcm_tx.clone();
+                device.build_input_stream(
+                    &cfg,
+                    move |data: &[i16], _| {
+                        let f32_buf: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
+                        let stereo = convert_to_stereo(&f32_buf, in_ch);
+                        if !stereo.is_empty() {
+                            let _ = tx_i16.try_send((stereo, in_rate));
+                        }
+                    },
+                    |err| eprintln!("DESKTOP MIC CAPTURE ERR: {err}"),
+                    None,
+                )
+            }
+            _ => return,
+        };
+
+        let Ok(stream) = stream_res else { return };
+        if stream.play().is_err() {
+            return;
+        }
+        while keepalive_flag.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    Ok(())
 }
 
 fn fallback_subnet_broadcasts() -> Vec<String> {
@@ -1445,7 +1775,6 @@ fn build_discovery_targets() -> Vec<String> {
             }
         }
     }
-    eprintln!("SYNC DISCOVERY TARGETS: {:?}", targets);
     targets
 }
 
@@ -1458,9 +1787,12 @@ fn drain_tokio_udp_socket(sock: &UdpSocket) {
     }
 }
 
-fn parse_matching_pong(buf: &[u8], expected_t1: u64) -> Option<SyncPong> {
+fn parse_matching_pong(buf: &[u8], expected_t1: u64, target_hub_id: u64) -> Option<SyncPong> {
     let pong = bincode::deserialize::<SyncPong>(buf).ok()?;
-    if pong.client_send_time == expected_t1 {
+    if pong.protocol_version == PROTOCOL_VERSION
+        && pong.client_send_time == expected_t1
+        && (target_hub_id == 0 || pong.hub_id == target_hub_id)
+    {
         Some(pong)
     } else {
         None
@@ -1470,6 +1802,7 @@ fn parse_matching_pong(buf: &[u8], expected_t1: u64) -> Option<SyncPong> {
 async fn recv_matching_pong(
     sock: &UdpSocket,
     expected_t1: u64,
+    target_hub_id: u64,
     mono_clock: &MonoClock,
     max_wait: Duration,
 ) -> Option<(SocketAddr, SyncPong, f64)> {
@@ -1483,7 +1816,7 @@ async fn recv_matching_pong(
         match timeout(remaining, sock.recv_from(&mut buf)).await {
             Ok(Ok((len, src))) => {
                 let t4 = mono_clock.local_now_us();
-                if let Some(pong) = parse_matching_pong(&buf[..len], expected_t1) {
+                if let Some(pong) = parse_matching_pong(&buf[..len], expected_t1, target_hub_id) {
                     return Some((src, pong, t4));
                 }
             }
@@ -1493,7 +1826,7 @@ async fn recv_matching_pong(
 }
 
 struct TelemetryDeduper {
-    last_key: Option<(String, u32, u32, i32, i64, u32)>,
+    last_key: Option<(String, u32, u32, i32, i64, u32, i32, u16)>,
     last_emit: Instant,
 }
 
@@ -1513,6 +1846,8 @@ impl TelemetryDeduper {
             (tel.latency * 10.0).round() as i32,
             (tel.theta / 10.0).round() as i64,
             (tel.rms * 100.0).round() as u32,
+            tel.trim_us,
+            tel.active_clients,
         );
         let changed = self.last_key.as_ref() != Some(&key);
         if force || changed || self.last_emit.elapsed() >= Duration::from_secs(2) {
@@ -1523,16 +1858,130 @@ impl TelemetryDeduper {
     }
 }
 
+fn next_unique_id(clock: &MonoClock, salt: u64) -> u64 {
+    let mut seed = clock.wall_epoch_us()
+        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ salt;
+    seed ^= seed >> 30;
+    seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    seed ^= seed >> 27;
+    seed = seed.wrapping_mul(0x94D0_49BB_1331_11EB);
+    (seed ^ (seed >> 31)).max(1)
+}
+
 #[command]
-async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+fn get_device_capabilities() -> DeviceCapabilities {
+    #[cfg(target_os = "android")]
+    {
+        let (sdk, model) = android_bridge::query_device_info();
+        DeviceCapabilities {
+            is_android: true,
+            android_sdk: sdk,
+            supports_playback_capture: sdk >= 29,
+            supports_mic_capture: true,
+            default_hub_name: clamp_hub_name(&model),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let host_name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "Desktop Hub".to_string());
+        DeviceCapabilities {
+            is_android: false,
+            android_sdk: 0,
+            supports_playback_capture: false,
+            supports_mic_capture: true,
+            default_hub_name: clamp_hub_name(&host_name),
+        }
+    }
+}
+
+#[command]
+async fn scan_hubs() -> Result<Vec<HubSummaryUi>, String> {
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    sock.set_broadcast(true).map_err(|e| e.to_string())?;
+    tune_tokio_udp_socket(&sock, Some(131_072), Some(131_072), Some(DSCP_EF_TOS));
+
+    let mono_clock = MonoClock::new();
+    let targets = build_discovery_targets();
+    let mut directory = HubDirectory::default();
+    let scan_id = next_unique_id(&mono_clock, 0x51A4_0001);
+
+    for _ in 0..3 {
+        let t1 = mono_clock.now_us();
+        let ping = SyncPing {
+            protocol_version: PROTOCOL_VERSION,
+            target_hub_id: 0,
+            client_send_time: t1,
+            client_id: scan_id,
+            underruns: 0,
+            drops_recovered: 0,
+            drops_unrecovered: 0,
+            queue_headroom_us: 0,
+        };
+        if let Ok(bytes) = bincode::serialize(&ping) {
+            for dest in &targets {
+                let _ = sock.send_to(&bytes, dest).await;
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(160);
+        let mut buf = [0u8; 1024];
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match timeout(rem, sock.recv_from(&mut buf)).await {
+                Ok(Ok((len, src))) => {
+                    if let Ok(pong) = bincode::deserialize::<SyncPong>(&buf[..len]) {
+                        directory.ingest_pong(&pong, src, mono_clock.now_us());
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+
+    let list = directory
+        .list()
+        .into_iter()
+        .map(|h| HubSummaryUi {
+            hub_id: h.hub_id,
+            hub_name: h.hub_name,
+            hub_role: h.hub_role,
+            ip: h.addr.ip().to_string(),
+            stream_epoch: h.stream_epoch,
+            active_clients: h.active_clients,
+            buffer_ms: h.playout_buffer_us as f64 / 1000.0,
+            trim_us: h.trim_us,
+        })
+        .collect();
+    Ok(list)
+}
+
+#[command]
+async fn connect_to_hub(
+    target_hub_id: Option<u64>,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let requested_hub_id = target_hub_id.unwrap_or(0);
     let session_flag = {
         let mut ctrl = state.session.lock().unwrap();
+        if ctrl.role == ActiveRole::Hub && (ctrl.is_connected || ctrl.is_connecting) {
+            return Err("Stop Hub Broadcast before connecting as a Receiver Node.".to_string());
+        }
         if ctrl.is_connected {
             return Ok("Already connected.".to_string());
         }
         if ctrl.is_connecting {
             return Err("Connection already in progress.".to_string());
         }
+        ctrl.role = ActiveRole::Node;
         ctrl.is_connecting = true;
         let flag = Arc::new(AtomicBool::new(true));
         if let Some(old) = ctrl.active_cancel.replace(flag.clone()) {
@@ -1550,14 +1999,7 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
     set_active_session(session_flag.clone(), app_handle.clone());
     acquire_android_sync_locks();
     let mono_clock = MonoClock::new();
-    let mut seed = mono_clock.wall_epoch_us()
-        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (&guard as *const _ as u64);
-    seed ^= seed >> 30;
-    seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    seed ^= seed >> 27;
-    seed = seed.wrapping_mul(0x94D0_49BB_1331_11EB);
-    let client_id = (seed ^ (seed >> 31)).max(1);
+    let client_id = next_unique_id(&mono_clock, &guard as *const _ as u64);
 
     let stats = Arc::new(NodeStats {
         client_id,
@@ -1566,10 +2008,10 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         drops_unrecovered: AtomicU32::new(0),
         queue_headroom_us: AtomicI32::new(0),
         playout_buffer_us: AtomicU32::new(100_000),
+        trim_us: AtomicI32::new(0),
         rms_bits: AtomicU32::new(0.0_f32.to_bits()),
     });
 
-    // 1. ZERO-CONFIG MULTI-INTERFACE DISCOVERY + UNICAST CALIBRATION
     let sync_socket = UdpSocket::bind("0.0.0.0:0")
         .await
         .map_err(|e| e.to_string())?;
@@ -1582,7 +2024,13 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
     let mut initial_samples: Vec<(f64, f64, f64)> = Vec::with_capacity(45);
     let mut server_ip = String::new();
     let mut unicast_target = String::new();
+    let mut locked_hub_id = requested_hub_id;
+    let mut locked_hub_name = String::new();
+    let mut locked_hub_role: Option<HubRole> = None;
+    let mut locked_epoch = 0u64;
     let mut initial_buf_ms = 100.0;
+    let mut latest_trim_us = 0i32;
+    let mut latest_clients = 0u16;
 
     let _ = app_handle.emit(
         "sync-update",
@@ -1594,6 +2042,11 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
             buffer_ms: initial_buf_ms,
             drops_recovered: 0,
             rms: 0.0,
+            hub_id: locked_hub_id,
+            hub_name: String::new(),
+            hub_role: None,
+            trim_us: 0,
+            active_clients: 0,
         },
     );
 
@@ -1607,6 +2060,8 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         let t1 = mono_clock.local_now_us();
         let expected_t1 = t1.round() as u64;
         let ping = SyncPing {
+            protocol_version: PROTOCOL_VERSION,
+            target_hub_id: locked_hub_id,
             client_send_time: expected_t1,
             client_id,
             underruns: 0,
@@ -1624,21 +2079,32 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
             let _ = sync_socket.send_to(&bytes, &unicast_target).await;
         }
 
-        if let Some((src, pong, t4)) =
-            recv_matching_pong(&sync_socket, expected_t1, &mono_clock, Duration::from_millis(200))
-                .await
+        if let Some((src, pong, t4)) = recv_matching_pong(
+            &sync_socket,
+            expected_t1,
+            locked_hub_id,
+            &mono_clock,
+            Duration::from_millis(200),
+        )
+        .await
         {
             let was_discovery = unicast_target.is_empty();
             if was_discovery {
-                // Latch server_ip / unicast_target ONLY AFTER SyncPong deserializes & matches t1
                 server_ip = src.ip().to_string();
                 unicast_target = format!("{}:8080", server_ip);
+                locked_hub_id = pong.hub_id;
+                locked_hub_name = clamp_hub_name(&pong.hub_name);
+                locked_hub_role = Some(pong.hub_role);
+                locked_epoch = pong.stream_epoch;
             }
 
             initial_buf_ms = pong.playout_buffer_us as f64 / 1000.0;
+            latest_trim_us = pong.trim_us;
+            latest_clients = pong.active_clients;
             stats
                 .playout_buffer_us
                 .store(pong.playout_buffer_us, Ordering::Relaxed);
+            stats.trim_us.store(pong.trim_us, Ordering::Relaxed);
 
             if !was_discovery {
                 let t2 = pong.master_recv_time as f64;
@@ -1657,37 +2123,39 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
             let _ = app_handle.emit(
                 "sync-update",
                 SyncTelemetry {
-                    status: format!("Calibrating Unicast Sync ({}/45)...", i),
+                    status: format!("Calibrating {} ({}/45)...", locked_hub_name, i),
                     alpha: 1.0,
                     theta: 0.0,
                     latency: 0.0,
                     buffer_ms: initial_buf_ms,
                     drops_recovered: 0,
                     rms: 0.0,
+                    hub_id: locked_hub_id,
+                    hub_name: locked_hub_name.clone(),
+                    hub_role: locked_hub_role,
+                    trim_us: latest_trim_us,
+                    active_clients: latest_clients,
                 },
             );
         }
     }
 
+    let Some((best_samples, init_theta, init_latency_ms)) =
+        NodeClockEstimator::calibrate_initial(&initial_samples)
+    else {
+        return Err("Hub not found on Wi-Fi / Hotspot. Start Hub Broadcast on same network.".to_string());
+    };
     if initial_samples.len() < 8 {
         return Err("Hub not found on Wi-Fi / Hotspot. Start Hub Broadcast on same network.".to_string());
     }
 
-    initial_samples.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-    let keep = ((initial_samples.len() as f64 * 0.35).ceil() as usize).max(4);
-    let best_samples: Vec<(f64, f64, f64)> = initial_samples.into_iter().take(keep).collect();
-
-    let (_, init_theta, _) = weighted_ols(&best_samples, false);
-    let init_latency_ms = best_samples.iter().map(|s| (s.0 / 2.0) / 1000.0).sum::<f64>()
-        / best_samples.len() as f64;
-
     eprintln!(
-        "SYNC INIT: server={} best_n={} min_rtt={:.2}ms max_best_rtt={:.2}ms init_theta={:.0}us",
+        "SYNC INIT: hub={} ({}) best_n={} init_theta={:.0}us rtt_lat={:.2}ms",
+        locked_hub_name,
         server_ip,
         best_samples.len(),
-        best_samples.first().map(|s| s.0 / 1000.0).unwrap_or(0.0),
-        best_samples.last().map(|s| s.0 / 1000.0).unwrap_or(0.0),
-        init_theta
+        init_theta,
+        init_latency_ms
     );
 
     let t0 = mono_clock.wall_epoch_us() as f64;
@@ -1696,13 +2164,18 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
     let _ = app_handle.emit(
         "sync-update",
         SyncTelemetry {
-            status: format!("LOCKED TO HUB: {}", server_ip),
+            status: format!("LOCKED TO {}", locked_hub_name),
             alpha: 1.0,
             theta: init_theta,
             latency: init_latency_ms,
             buffer_ms: initial_buf_ms,
             drops_recovered: 0,
             rms: 0.0,
+            hub_id: locked_hub_id,
+            hub_name: locked_hub_name.clone(),
+            hub_role: locked_hub_role,
+            trim_us: latest_trim_us,
+            active_clients: latest_clients,
         },
     );
 
@@ -1728,7 +2201,6 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         return Err("Failed to initialize audio output device.".to_string());
     }
 
-    // Bind UDP :8081 BEFORE promoting connection or starting ForegroundService so bind errors surface to UI.
     let mut bound_audio_socket = None;
     let mut last_bind_err = String::new();
     for attempt in 0..20 {
@@ -1771,19 +2243,20 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         ctrl.is_connected = true;
     }
 
-    // Start Android ForegroundService ONLY AFTER discovery + audio init + :8081 bind succeed!
     start_android_foreground_service();
     let _ = app_handle.emit("connection-state", true);
 
-    // THREAD 2: Large-SO_RCVBUF UDP Audio Listener + FEC Reconstructor
+    // THREAD 2: Protocol v2 UDP Audio Listener + StreamGuard + FEC Reconstructor
     let listen_flag = session_flag.clone();
     let recv_stats = stats.clone();
     let app_handle_recv = app_handle.clone();
+    let recv_hub_name = locked_hub_name.clone();
     std::thread::spawn(move || {
         tune_std_udp_socket(&audio_socket, Some(1_048_576), None, Some(DSCP_EF_TOS));
         let _ = audio_socket.set_read_timeout(Some(Duration::from_millis(50)));
 
         let mut fec = FecReceiver::new();
+        let mut stream_guard = StreamGuard::new(locked_hub_id);
         let mut decoded_batch = Vec::with_capacity(4);
         let mut buf = [0u8; 8192];
         let mut net_errs = 0u32;
@@ -1792,16 +2265,74 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
             match audio_socket.recv_from(&mut buf) {
                 Ok((len, _)) => {
                     net_errs = 0;
-                    if let Ok(packet) = bincode::deserialize::<AudioPacket>(&buf[..len]) {
-                        fec.ingest(&packet, &mut decoded_batch);
-                        recv_stats
-                            .drops_recovered
-                            .store(fec.drops_recovered, Ordering::Relaxed);
-                        recv_stats
-                            .drops_unrecovered
-                            .store(fec.drops_unrecovered, Ordering::Relaxed);
-                        for frame in decoded_batch.drain(..) {
-                            let _ = pkt_tx.try_send(frame);
+                    if let Ok(wire) = bincode::deserialize::<WirePacket>(&buf[..len]) {
+                        match wire {
+                            WirePacket::Audio(packet) => {
+                                if matches!(
+                                    stream_guard.validate_audio(&packet, &mut fec),
+                                    PacketAccept::Accepted | PacketAccept::EpochAdvanced { .. }
+                                ) {
+                                    fec.ingest(&packet, &mut decoded_batch);
+                                    recv_stats
+                                        .drops_recovered
+                                        .store(fec.drops_recovered, Ordering::Relaxed);
+                                    recv_stats
+                                        .drops_unrecovered
+                                        .store(fec.drops_unrecovered, Ordering::Relaxed);
+                                    for frame in decoded_batch.drain(..) {
+                                        let _ = pkt_tx.try_send(frame);
+                                    }
+                                }
+                            }
+                            WirePacket::Goodbye {
+                                protocol_version,
+                                hub_id,
+                                stream_epoch,
+                            } => {
+                                if stream_guard.is_matching_goodbye(
+                                    protocol_version,
+                                    hub_id,
+                                    stream_epoch,
+                                ) {
+                                    listen_flag.store(false, Ordering::Release);
+                                    if let Some(st) = app_handle_recv.try_state::<AppState>() {
+                                        let mut ctrl = st.session.lock().unwrap();
+                                        if ctrl
+                                            .active_cancel
+                                            .as_ref()
+                                            .is_some_and(|f| Arc::ptr_eq(f, &listen_flag))
+                                        {
+                                            ctrl.role = ActiveRole::Idle;
+                                            ctrl.active_cancel = None;
+                                            ctrl.is_connecting = false;
+                                            ctrl.is_connected = false;
+                                        }
+                                    }
+                                    clear_active_session_if_matches(&listen_flag);
+                                    release_android_sync_locks();
+                                    let _ = app_handle_recv.emit("connection-state", false);
+                                    let _ = app_handle_recv.emit(
+                                        "sync-update",
+                                        SyncTelemetry {
+                                            status: format!("{recv_hub_name} stopped broadcasting."),
+                                            alpha: 1.0,
+                                            theta: 0.0,
+                                            latency: 0.0,
+                                            buffer_ms: 100.0,
+                                            drops_recovered: recv_stats
+                                                .drops_recovered
+                                                .load(Ordering::Relaxed),
+                                            rms: 0.0,
+                                            hub_id: 0,
+                                            hub_name: String::new(),
+                                            hub_role: None,
+                                            trim_us: 0,
+                                            active_clients: 0,
+                                        },
+                                    );
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -1845,6 +2376,11 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
                                             .drops_recovered
                                             .load(Ordering::Relaxed),
                                         rms: 0.0,
+                                        hub_id: locked_hub_id,
+                                        hub_name: recv_hub_name.clone(),
+                                        hub_role: locked_hub_role,
+                                        trim_us: recv_stats.trim_us.load(Ordering::Relaxed),
+                                        active_clients: 0,
                                     },
                                 );
                                 std::thread::sleep(Duration::from_millis(100));
@@ -1856,7 +2392,7 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         }
     });
 
-    // BACKGROUND SYNC TASK: Closed-loop telemetry + RTT²-Weighted Centered OLS + Auto-Recovery
+    // BACKGROUND SYNC TASK: Protocol v2 NodeClockEstimator + Auto-Recovery
     let sync_flag = session_flag.clone();
     let app_handle_bg = app_handle.clone();
     let mut hub_addr = unicast_target;
@@ -1872,17 +2408,17 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         let _ = ka_socket.set_broadcast(true);
         tune_tokio_udp_socket(&ka_socket, Some(262_144), Some(262_144), Some(DSCP_EF_TOS));
 
-        let mut history: VecDeque<(f64, f64, f64)> = best_samples
-            .iter()
-            .map(|&(rtt, t1, offset)| (rtt, t1 - t0, offset))
-            .collect();
-        let mut min_rtt_us = best_samples.iter().map(|s| s.0).fold(f64::MAX, f64::min);
-        let mut smoothed_theta = init_theta;
-        let mut diag_counter = 0u32;
+        let mut estimator = NodeClockEstimator::from_initial_samples(
+            t0,
+            &best_samples,
+            init_theta,
+            locked_hub_id,
+            locked_epoch,
+        );
         let mut missed_pongs = 0u32;
-        let mut epoch_jump_streak = 0u32;
-        let mut burst_remaining = 0u32;
         let mut deduper = TelemetryDeduper::new();
+        let mut active_hub_name = locked_hub_name;
+        let mut active_hub_role = locked_hub_role;
 
         while sync_flag.load(Ordering::Acquire) {
             drain_tokio_udp_socket(&ka_socket);
@@ -1890,6 +2426,8 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
             let t1 = mono_clock.local_now_us();
             let expected_t1 = t1.round() as u64;
             let ping = SyncPing {
+                protocol_version: PROTOCOL_VERSION,
+                target_hub_id: locked_hub_id,
                 client_send_time: expected_t1,
                 client_id: stats.client_id,
                 underruns: stats.underruns.load(Ordering::Relaxed),
@@ -1901,7 +2439,6 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
             if let Ok(bytes) = bincode::serialize(&ping) {
                 let send_ok = ka_socket.send_to(&bytes, &hub_addr).await.is_ok();
                 if !send_ok || missed_pongs >= 8 {
-                    // Recover cleanly from Wi-Fi roam, sleep wake, or Hub restart on new IP
                     if let Ok(fresh) = UdpSocket::bind("0.0.0.0:0").await {
                         let _ = fresh.set_broadcast(true);
                         tune_tokio_udp_socket(&fresh, Some(262_144), Some(262_144), Some(DSCP_EF_TOS));
@@ -1914,9 +2451,14 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
                 }
             }
 
-            if let Some((src, pong, t4)) =
-                recv_matching_pong(&ka_socket, expected_t1, &mono_clock, Duration::from_millis(300))
-                    .await
+            if let Some((src, pong, t4)) = recv_matching_pong(
+                &ka_socket,
+                expected_t1,
+                locked_hub_id,
+                &mono_clock,
+                Duration::from_millis(300),
+            )
+            .await
             {
                 missed_pongs = 0;
                 let fresh_hub = format!("{}:8080", src.ip());
@@ -1926,102 +2468,34 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
                     hub_addr = fresh_hub;
                 }
 
+                active_hub_name = clamp_hub_name(&pong.hub_name);
+                active_hub_role = Some(pong.hub_role);
                 stats
                     .playout_buffer_us
                     .store(pong.playout_buffer_us, Ordering::Relaxed);
+                stats.trim_us.store(pong.trim_us, Ordering::Relaxed);
 
-                let t2 = pong.master_recv_time as f64;
-                let t3 = pong.master_send_time as f64;
-                let rtt = ((t4 - t1) - (t3 - t2)).max(0.0);
-
-                if rtt < min_rtt_us {
-                    min_rtt_us = rtt;
-                } else {
-                    min_rtt_us += ((rtt - min_rtt_us) * 0.02).clamp(35.0, 500.0);
-                }
-
-                let rtt_limit = (min_rtt_us * 1.45 + 3_000.0).max(15_000.0);
-                if rtt <= rtt_limit {
-                    let offset = ((t2 - t1) + (t3 - t4)) / 2.0;
-                    let latency_ms = (rtt / 2.0) / 1000.0;
-
-                    let jump_us = (offset - smoothed_theta).abs();
-                    if jump_us > 15_000.0 {
-                        epoch_jump_streak = epoch_jump_streak.saturating_add(1);
-                        if hub_migrated || rtt < 25_000.0 || epoch_jump_streak >= 2 {
-                            eprintln!(
-                                "SYNC EPOCH RESET: jump={:.2}ms rtt={:.2}ms -> re-centering clock",
-                                jump_us / 1000.0,
-                                rtt / 1000.0
-                            );
-                            history.clear();
-                            smoothed_theta = offset;
-                            min_rtt_us = rtt;
-                            epoch_jump_streak = 0;
-                            burst_remaining = 8;
-                            clock_state.set(t1, 1.0, offset);
-                        }
-                    } else {
-                        epoch_jump_streak = 0;
-                    }
-
-                    if history.len() >= 80 {
-                        history.pop_front();
-                    }
-                    history.push_back((rtt, t1 - t0, offset));
-
-                    if history.len() >= 10 {
-                        let mut sorted: Vec<(f64, f64, f64)> = history.iter().copied().collect();
-                        sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-                        let clean_len = ((sorted.len() * 2) / 5).max(6).min(sorted.len());
-                        let clean = &sorted[..clean_len];
-
-                        let mut x_min = f64::MAX;
-                        let mut x_max = f64::MIN;
-                        for &(_, x, _) in clean {
-                            x_min = x_min.min(x);
-                            x_max = x_max.max(x);
-                        }
-                        let x_span = x_max - x_min;
-                        let allow_slope = clean.len() >= 18 && x_span >= 25_000_000.0;
-
-                        let (w_mean_x, w_mean_y, m) = weighted_ols(clean, allow_slope);
-                        let new_alpha = 1.0 + m;
-                        if history.len() == 10 && burst_remaining > 0 {
-                            smoothed_theta = w_mean_y;
-                        } else {
-                            smoothed_theta += (w_mean_y - smoothed_theta) * 0.35;
-                        }
-                        let t_ref = t0 + w_mean_x;
-
-                        clock_state.set(t_ref, new_alpha, smoothed_theta);
-
-                        diag_counter += 1;
-                        if diag_counter % 8 == 0 {
-                            eprintln!(
-                                "SYNC DIAG: rtt={:.2}ms min={:.2}ms dtheta={:.0}us alpha={:.7} buf={:.0}ms",
-                                rtt / 1000.0,
-                                min_rtt_us / 1000.0,
-                                w_mean_y - init_theta,
-                                new_alpha,
-                                pong.playout_buffer_us as f64 / 1000.0
-                            );
-                        }
-
-                        deduper.emit_if_needed(
-                            &app_handle_bg,
-                            SyncTelemetry {
-                                status: "ACTIVE SYNC".to_string(),
-                                alpha: new_alpha,
-                                theta: smoothed_theta,
-                                latency: latency_ms,
-                                buffer_ms: pong.playout_buffer_us as f64 / 1000.0,
-                                drops_recovered: stats.drops_recovered.load(Ordering::Relaxed),
-                                rms: f32::from_bits(stats.rms_bits.load(Ordering::Relaxed)),
-                            },
-                            false,
-                        );
-                    }
+                if let Some(update) =
+                    estimator.ingest_pong(t1, t4, &pong, hub_migrated, &clock_state)
+                {
+                    deduper.emit_if_needed(
+                        &app_handle_bg,
+                        SyncTelemetry {
+                            status: "ACTIVE SYNC".to_string(),
+                            alpha: update.alpha,
+                            theta: update.theta,
+                            latency: update.latency_ms,
+                            buffer_ms: pong.playout_buffer_us as f64 / 1000.0,
+                            drops_recovered: stats.drops_recovered.load(Ordering::Relaxed),
+                            rms: f32::from_bits(stats.rms_bits.load(Ordering::Relaxed)),
+                            hub_id: pong.hub_id,
+                            hub_name: active_hub_name.clone(),
+                            hub_role: active_hub_role,
+                            trim_us: pong.trim_us,
+                            active_clients: pong.active_clients,
+                        },
+                        update.epoch_reset,
+                    );
                 }
             } else {
                 missed_pongs = missed_pongs.saturating_add(1);
@@ -2030,21 +2504,26 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
                         &app_handle_bg,
                         SyncTelemetry {
                             status: "Re-acquiring Hub...".to_string(),
-                            alpha: 1.0,
-                            theta: smoothed_theta,
+                            alpha: estimator.alpha(),
+                            theta: estimator.theta(),
                             latency: 0.0,
                             buffer_ms: stats.playout_buffer_us.load(Ordering::Relaxed) as f64
                                 / 1000.0,
                             drops_recovered: stats.drops_recovered.load(Ordering::Relaxed),
                             rms: f32::from_bits(stats.rms_bits.load(Ordering::Relaxed)),
+                            hub_id: locked_hub_id,
+                            hub_name: active_hub_name.clone(),
+                            hub_role: active_hub_role,
+                            trim_us: stats.trim_us.load(Ordering::Relaxed),
+                            active_clients: 0,
                         },
                         false,
                     );
                 }
             }
 
-            let sleep_ms = if burst_remaining > 0 {
-                burst_remaining -= 1;
+            let sleep_ms = if estimator.burst_remaining() > 0 {
+                estimator.decrement_burst();
                 15
             } else {
                 350
@@ -2058,17 +2537,393 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
 }
 
 #[command]
+async fn start_hub_broadcast(
+    mode: String,
+    hub_name: Option<String>,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let is_mic = mode.eq_ignore_ascii_case("mic");
+    let hub_role = if is_mic {
+        HubRole::MobileMicHub
+    } else {
+        HubRole::MobilePlaybackHub
+    };
+
+    #[cfg(not(target_os = "android"))]
+    if !is_mic {
+        return Err(
+            "Desktop node supports Microphone broadcast mode here; use AudioSync Hub for system loopback."
+                .to_string(),
+        );
+    }
+
+    let trim_atomic = Arc::new(AtomicI32::new(0));
+    let session_flag = {
+        let mut ctrl = state.session.lock().unwrap();
+        if ctrl.is_connected || ctrl.is_connecting {
+            return Err("Disconnect active session before starting Hub Broadcast.".to_string());
+        }
+        ctrl.role = ActiveRole::Hub;
+        ctrl.is_connecting = true;
+        ctrl.hub_trim_us = Some(trim_atomic.clone());
+        let flag = Arc::new(AtomicBool::new(true));
+        if let Some(old) = ctrl.active_cancel.replace(flag.clone()) {
+            old.store(false, Ordering::Release);
+        }
+        flag
+    };
+
+    let mut guard = ConnectGuard {
+        session_flag: session_flag.clone(),
+        app_handle: app_handle.clone(),
+        defused: false,
+    };
+
+    set_active_session(session_flag.clone(), app_handle.clone());
+
+    let std_time_sock = bind_reuse_udp_socket("0.0.0.0:8080")
+        .map_err(|e| format!("UDP port 8080 unavailable: {e}"))?;
+    std_time_sock
+        .set_nonblocking(true)
+        .map_err(|e| e.to_string())?;
+    let time_socket = UdpSocket::from_std(std_time_sock).map_err(|e| e.to_string())?;
+    let _ = time_socket.set_broadcast(true);
+    tune_tokio_udp_socket(&time_socket, Some(262_144), Some(262_144), Some(DSCP_EF_TOS));
+
+    let tx_socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    tx_socket.set_broadcast(true).map_err(|e| e.to_string())?;
+    tune_std_udp_socket(&tx_socket, None, Some(1_048_576), Some(DSCP_EF_TOS));
+
+    let mono_clock = MonoClock::new();
+    let hub_id = next_unique_id(&mono_clock, &guard as *const _ as u64);
+    let stream_epoch = mono_clock.now_us().max(1);
+    let resolved_name = clamp_hub_name(
+        hub_name
+            .as_deref()
+            .unwrap_or(&get_device_capabilities().default_hub_name),
+    );
+
+    let (pcm_tx, pcm_rx) = bounded::<(Vec<f32>, u32)>(64);
+    set_hub_pcm_sink(pcm_tx.clone());
+
+    #[cfg(target_os = "android")]
+    {
+        let android_mode = if is_mic { "HUB_MIC" } else { "HUB_PLAYBACK" };
+        let consent_rx = android_bridge::request_capture_consent(android_mode)?;
+        match timeout(Duration::from_secs(60), consent_rx).await {
+            Ok(Ok(Ok(()))) => {
+                android_bridge::mark_hub_fgs_active();
+            }
+            Ok(Ok(Err(err))) => return Err(err),
+            Ok(Err(_)) => return Err("Capture permission flow was interrupted.".to_string()),
+            Err(_) => return Err("Timed out waiting for capture permission.".to_string()),
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        spawn_desktop_mic_capture(session_flag.clone(), pcm_tx)?;
+    }
+
+    acquire_android_sync_locks();
+
+    if !session_flag.load(Ordering::Acquire) {
+        return Err("Hub startup cancelled.".to_string());
+    }
+    {
+        let mut ctrl = state.session.lock().unwrap();
+        if !ctrl
+            .active_cancel
+            .as_ref()
+            .is_some_and(|f| Arc::ptr_eq(f, &session_flag))
+        {
+            return Err("Hub startup cancelled.".to_string());
+        }
+        ctrl.is_connecting = false;
+        ctrl.is_connected = true;
+    }
+
+    let buffer_us_atomic = Arc::new(AtomicU32::new(100_000));
+    let adaptive_ctrl = Arc::new(Mutex::new(AdaptiveController::new(
+        buffer_us_atomic.clone(),
+        mono_clock.now_us(),
+    )));
+    let client_table = Arc::new(Mutex::new(ConnectedClientTable::new()));
+    let hub_rms_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+
+    // HUB TX WORKER: Compact Mobile-as-Hub framing (150 / 133 pps ADPCM4 + 2x FEC) + Goodbye teardown
+    let tx_flag = session_flag.clone();
+    let tx_table = client_table.clone();
+    let tx_buf_atomic = buffer_us_atomic.clone();
+    let tx_rms = hub_rms_bits.clone();
+    std::thread::spawn(move || {
+        let mut encoder = PacketEncoderSession::new(hub_id, stream_epoch, true);
+        let mut carry: Vec<f32> = Vec::with_capacity(4096);
+        let mut active_rate = 48_000u32;
+        let mut anchor_us: Option<f64> = None;
+        let mut targets: Vec<SocketAddr> = Vec::with_capacity(16);
+        let mut drop_window = false;
+        let mut client_count = 0usize;
+        let mut last_snapshot = Instant::now() - Duration::from_secs(1);
+
+        while tx_flag.load(Ordering::Acquire) {
+            match pcm_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok((stereo, rate)) => {
+                    if rate != active_rate && rate > 0 {
+                        active_rate = rate;
+                        carry.clear();
+                        anchor_us = None;
+                    }
+                    carry.extend_from_slice(&stereo);
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    tx_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                    continue;
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+
+            while let Ok((stereo, rate)) = pcm_rx.try_recv() {
+                if rate == active_rate {
+                    carry.extend_from_slice(&stereo);
+                }
+            }
+
+            if last_snapshot.elapsed() >= Duration::from_millis(25) {
+                let (cnt, drops) = tx_table
+                    .lock()
+                    .unwrap()
+                    .prune_and_snapshot(mono_clock.now_us(), &mut targets);
+                client_count = cnt;
+                drop_window = drops;
+                last_snapshot = Instant::now();
+            }
+
+            let (frames_per_pkt, use_compact_fec) = encoder.framing_for(client_count, drop_window);
+            let samples_per_pkt = frames_per_pkt * 2;
+            let chunk_dur_us = (frames_per_pkt as f64 / active_rate as f64) * 1_000_000.0;
+
+            while carry.len() >= samples_per_pkt && tx_flag.load(Ordering::Acquire) {
+                let chunk: Vec<f32> = carry.drain(..samples_per_pkt).collect();
+                let sum_sq: f32 = chunk.iter().map(|&s| s * s).sum();
+                let rms = (sum_sq / chunk.len().max(1) as f32).sqrt().clamp(0.0, 1.0);
+                tx_rms.store(rms.to_bits(), Ordering::Relaxed);
+
+                let now_us = mono_clock.local_now_us();
+                let play_cursor = match anchor_us {
+                    Some(prev) => {
+                        let drift = now_us - prev;
+                        if drift.abs() > 40_000.0 {
+                            now_us
+                        } else {
+                            prev + drift * 0.015
+                        }
+                    }
+                    None => now_us,
+                };
+                anchor_us = Some(play_cursor + chunk_dur_us);
+
+                let lookahead_us = tx_buf_atomic.load(Ordering::Relaxed) as f64;
+                let target_play_time = (play_cursor + lookahead_us).round() as u64;
+
+                let wire =
+                    encoder.encode_chunk(&chunk, active_rate, target_play_time, use_compact_fec);
+                if !targets.is_empty() {
+                    if let Ok(bytes) = bincode::serialize(&wire) {
+                        for addr in &targets {
+                            let _ = tx_socket.send_to(&bytes, addr);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Send explicit Goodbye packets so all listening Nodes tear down cleanly right away.
+        let mut final_targets = Vec::new();
+        tx_table
+            .lock()
+            .unwrap()
+            .prune_and_snapshot(mono_clock.now_us(), &mut final_targets);
+        if let Ok(goodbye) = bincode::serialize(&encoder.build_goodbye_packet()) {
+            for _ in 0..3 {
+                for addr in &final_targets {
+                    let _ = tx_socket.send_to(&goodbye, addr);
+                }
+            }
+        }
+    });
+
+    // HUB TIME SERVER TASK: Protocol v2 SyncPing -> SyncPong (:8080)
+    let ts_flag = session_flag.clone();
+    let ts_table = client_table.clone();
+    let ts_ctrl = adaptive_ctrl.clone();
+    let ts_buf_atomic = buffer_us_atomic.clone();
+    let ts_trim = trim_atomic.clone();
+    let ts_name = resolved_name.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        while ts_flag.load(Ordering::Acquire) {
+            match timeout(Duration::from_millis(120), time_socket.recv_from(&mut buf)).await {
+                Ok(Ok((len, src))) => {
+                    let t2 = mono_clock.now_us();
+                    if let Ok(ping) = bincode::deserialize::<SyncPing>(&buf[..len]) {
+                        if ping.protocol_version != PROTOCOL_VERSION {
+                            continue;
+                        }
+                        if ping.target_hub_id != 0 && ping.target_hub_id != hub_id {
+                            continue;
+                        }
+
+                        let (active_clients, buf_us, trim_us) = if ping.target_hub_id == hub_id {
+                            let outcome = ts_table
+                                .lock()
+                                .unwrap()
+                                .ingest_ping(&ping, src, t2, 8081);
+                            let mut ctrl = ts_ctrl.lock().unwrap();
+                            ctrl.on_client_feedback(
+                                t2,
+                                outcome.delta_underruns,
+                                outcome.delta_unrecovered,
+                                outcome.min_active_headroom_us,
+                            );
+                            (
+                                outcome.active_clients,
+                                ctrl.target_us(),
+                                ts_trim.load(Ordering::Relaxed),
+                            )
+                        } else {
+                            // LAN hub discovery scan (`target_hub_id == 0`) — reply without registering
+                            let count = ts_table.lock().unwrap().active_count().min(u16::MAX as usize) as u16;
+                            (
+                                count,
+                                ts_buf_atomic.load(Ordering::Relaxed),
+                                ts_trim.load(Ordering::Relaxed),
+                            )
+                        };
+
+                        let t3 = mono_clock.now_us();
+                        let pong = SyncPong {
+                            protocol_version: PROTOCOL_VERSION,
+                            hub_id,
+                            hub_name: ts_name.clone(),
+                            hub_role,
+                            stream_epoch,
+                            client_send_time: ping.client_send_time,
+                            master_recv_time: t2,
+                            master_send_time: t3,
+                            playout_buffer_us: buf_us,
+                            trim_us,
+                            active_clients,
+                        };
+                        if let Ok(bytes) = bincode::serialize(&pong) {
+                            let _ = time_socket.send_to(&bytes, src).await;
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+    });
+
+    // HUB UI TELEMETRY SNAPSHOT TASK (~4 Hz)
+    let ui_flag = session_flag.clone();
+    let ui_app = app_handle.clone();
+    let ui_table = client_table;
+    let ui_buf = buffer_us_atomic;
+    let ui_trim = trim_atomic;
+    let ui_rms = hub_rms_bits;
+    let ui_name = resolved_name.clone();
+    let ui_mode = if is_mic { "mic" } else { "playback" }.to_string();
+    tokio::spawn(async move {
+        while ui_flag.load(Ordering::Acquire) {
+            let now_us = mono_clock.now_us();
+            let clients: Vec<HubClientView> = {
+                let mut tbl = ui_table.lock().unwrap();
+                tbl.prune_stale(now_us);
+                tbl.iter()
+                    .map(|c| HubClientView {
+                        id: c.id,
+                        ip: c.ip.to_string(),
+                        drops_recovered: c.drops_recovered,
+                        drops_unrecovered: c.drops_unrecovered,
+                        underruns: c.underruns,
+                        headroom_ms: c.last_headroom_us as f64 / 1000.0,
+                        late: tbl.is_client_late(c, now_us),
+                    })
+                    .collect()
+            };
+
+            let _ = ui_app.emit(
+                "hub-update",
+                HubTelemetry {
+                    is_broadcasting: true,
+                    mode: ui_mode.clone(),
+                    hub_id,
+                    hub_name: ui_name.clone(),
+                    active_clients: clients.len(),
+                    buffer_ms: ui_buf.load(Ordering::Relaxed) as f64 / 1000.0,
+                    trim_us: ui_trim.load(Ordering::Relaxed),
+                    rms: f32::from_bits(ui_rms.load(Ordering::Relaxed)),
+                    drm_silence_detected: is_drm_silence_active(),
+                    clients,
+                    status: if ui_mode == "mic" {
+                        "Broadcasting Microphone Audio".to_string()
+                    } else {
+                        "Broadcasting Device Audio".to_string()
+                    },
+                },
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        let _ = ui_app.emit(
+            "hub-update",
+            HubTelemetry {
+                is_broadcasting: false,
+                mode: ui_mode,
+                hub_id,
+                hub_name: ui_name,
+                active_clients: 0,
+                buffer_ms: 100.0,
+                trim_us: 0,
+                rms: 0.0,
+                drm_silence_detected: false,
+                clients: Vec::new(),
+                status: "Broadcast Stopped".to_string(),
+            },
+        );
+    });
+
+    guard.defused = true;
+    Ok(format!("Broadcasting as {}", resolved_name))
+}
+
+#[command]
+fn set_hub_trim(trim_us: i32, state: State<AppState>) -> i32 {
+    let clamped = trim_us.clamp(-50_000, 50_000);
+    let ctrl = state.session.lock().unwrap();
+    if let Some(ref trim) = ctrl.hub_trim_us {
+        trim.store(clamped, Ordering::Release);
+    }
+    clamped
+}
+
+#[command]
 fn disconnect(app_handle: AppHandle, state: State<AppState>) -> String {
     let active = {
         let mut ctrl = state.session.lock().unwrap();
+        ctrl.role = ActiveRole::Idle;
         ctrl.is_connecting = false;
         ctrl.is_connected = false;
+        ctrl.hub_trim_us = None;
         ctrl.active_cancel.take()
     };
     if let Some(flag) = active {
         flag.store(false, Ordering::Release);
         clear_active_session_if_matches(&flag);
     }
+    clear_hub_pcm_sink();
     release_android_sync_locks();
     let _ = app_handle.emit("connection-state", false);
     "Disconnected.".to_string()
@@ -2079,12 +2934,21 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             session: Mutex::new(SessionControl {
+                role: ActiveRole::Idle,
                 active_cancel: None,
                 is_connecting: false,
                 is_connected: false,
+                hub_trim_us: None,
             }),
         })
-        .invoke_handler(tauri::generate_handler![connect_to_hub, disconnect])
+        .invoke_handler(tauri::generate_handler![
+            get_device_capabilities,
+            scan_hubs,
+            connect_to_hub,
+            start_hub_broadcast,
+            set_hub_trim,
+            disconnect
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -2092,6 +2956,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sync_audio_engine::receiver::weighted_ols;
 
     #[test]
     fn hw_latency_filter_rejects_dma_sawtooth_at_startup_and_locks_center() {
@@ -2126,11 +2991,9 @@ mod tests {
     #[test]
     fn hw_latency_filter_preserves_settled_seed_and_adapts_on_route_change() {
         let mut filter = HwLatencyFilter::from_settled_seed(13_500.0);
-        // Immediate output without 16-callback mute
         let first = filter.update(Some(13.6), 192, 48_000).unwrap();
         assert!((first - 13_500.0).abs() < 200.0);
 
-        // Route change to 180 ms Bluetooth A2DP converges quickly after 6 divergent callbacks
         let mut latest = first;
         for _ in 0..16 {
             latest = filter.update(Some(180.0), 192, 48_000).unwrap();
@@ -2139,19 +3002,27 @@ mod tests {
     }
 
     #[test]
-    fn pong_verification_rejects_stale_and_malformed_packets() {
-        assert!(parse_matching_pong(&[1, 2, 3], 42).is_none());
+    fn pong_verification_rejects_stale_wrong_hub_and_malformed_packets() {
+        assert!(parse_matching_pong(&[1, 2, 3], 42, 0).is_none());
 
         let stale = SyncPong {
+            protocol_version: PROTOCOL_VERSION,
+            hub_id: 99,
+            hub_name: "Test Hub".to_string(),
+            hub_role: HubRole::DesktopHub,
+            stream_epoch: 1,
             client_send_time: 100,
             master_recv_time: 200,
             master_send_time: 201,
             playout_buffer_us: 100_000,
             trim_us: 0,
+            active_clients: 1,
         };
         let stale_bytes = bincode::serialize(&stale).unwrap();
-        assert!(parse_matching_pong(&stale_bytes, 101).is_none());
-        assert!(parse_matching_pong(&stale_bytes, 100).is_some());
+        assert!(parse_matching_pong(&stale_bytes, 101, 0).is_none());
+        assert!(parse_matching_pong(&stale_bytes, 100, 77).is_none());
+        assert!(parse_matching_pong(&stale_bytes, 100, 99).is_some());
+        assert!(parse_matching_pong(&stale_bytes, 100, 0).is_some());
     }
 
     #[test]
@@ -2176,8 +3047,6 @@ mod tests {
 
     #[test]
     fn weighted_ols_prioritizes_low_rtt_samples_over_jittered_samples() {
-        // 3 ultra-clean 2 ms pings report true offset = 10_000 us;
-        // 3 noisy 25 ms queued pings bias offset to 22_000 us.
         let clean = vec![
             (2_000.0, 0.0, 10_000.0),
             (2_200.0, 1_000_000.0, 10_050.0),

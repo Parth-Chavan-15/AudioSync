@@ -2,20 +2,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{command, AppHandle, Emitter, Manager, State};
 use tokio::net::UdpSocket;
 
+use sync_audio_engine::broadcaster::{
+    build_goodbye_packet, AdaptiveController, ConnectedClientTable, PacketEncoderSession,
+};
 use sync_audio_engine::clock::{ClockState, MonoClock};
-use sync_audio_engine::codec::{encode_adpcm4_stereo, encode_pcm16};
-use sync_audio_engine::net::{tune_std_udp_socket, tune_tokio_udp_socket, DSCP_EF_TOS};
+use sync_audio_engine::fec::FecReceiver;
+use sync_audio_engine::net::{
+    bind_reuse_udp_socket, tune_std_udp_socket, tune_tokio_udp_socket, DSCP_EF_TOS,
+};
 use sync_audio_engine::playout::PlayoutEngine;
 use sync_audio_engine::protocol::{
-    AudioEncoding, AudioPacket, DecodedAudioFrame, FecSlice, SyncPing, SyncPong,
+    clamp_hub_name, DecodedAudioFrame, HubRole, SyncPing, SyncPong, WirePacket, PROTOCOL_VERSION,
+};
+use sync_audio_engine::receiver::{
+    speaker_time_for_trim, HubDirectory, HubSummary, NodeClockEstimator, PacketAccept, StreamGuard,
 };
 use wasapi::{
     AudioClient, Device, DeviceCollection, DeviceState, Direction, SampleType, ShareMode,
@@ -30,9 +37,6 @@ use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
 };
-
-const DROP_RECOVERY_WINDOW_US: u64 = 15_000_000;
-const CLIENT_TIMEOUT_US: u64 = 10_000_000;
 
 struct CapturedBatch {
     capture_end_us: u64,
@@ -72,6 +76,7 @@ struct ClientsSnapshotEvent {
     mirror_status: String,
     port_8080_ok: bool,
     port_8080_error: Option<String>,
+    trim_us: i32,
 }
 
 #[derive(Clone, Serialize)]
@@ -91,82 +96,74 @@ struct HubPreflight {
     is_live: bool,
 }
 
-struct ConnectedClient {
-    audio_target: SocketAddr,
-    ip: IpAddr,
-    last_seen_us: u64,
+#[derive(Clone, Serialize)]
+struct DiscoveredHubEvent {
+    hub_id: u64,
+    hub_name: String,
+    hub_role: String,
+    ip: String,
+    stream_epoch: u64,
+    active_clients: u16,
+    buffer_ms: f64,
+}
+
+#[derive(Clone, Serialize)]
+struct NodeTelemetryEvent {
+    is_connected: bool,
+    is_connecting: bool,
+    status: String,
+    hub_id: Option<u64>,
+    hub_name: String,
+    hub_role: String,
+    hub_ip: String,
+    buffer_ms: f64,
+    trim_us: i32,
+    fec_recovered: u32,
+    fec_unrecovered: u32,
     underruns: u32,
-    drops_recovered: u32,
-    drops_unrecovered: u32,
-    last_headroom_us: i32,
-    last_unrecovered_drop_us: u64,
-    last_underrun_us: u64,
+    headroom_ms: f64,
+    rtt_ms: f64,
+    alpha: f64,
+    theta_us: f64,
+    rms: f32,
+    output_device: String,
 }
 
-/// Automatically adapts target playout headroom `[45 ms .. 250 ms]` based purely on real
-/// active packet/underrun loss and the minimum headroom across all active clients.
-struct AdaptiveController {
-    floor_us: u32,
-    max_us: u32,
-    target_us: Arc<AtomicU32>,
-    last_ramp_up_us: u64,
-    last_decay_us: u64,
-    clean_since_us: u64,
+#[derive(Clone, Serialize)]
+struct NodeStateEvent {
+    is_connected: bool,
+    is_connecting: bool,
+    status: String,
 }
 
-impl AdaptiveController {
-    fn new(buffer_atomic: Arc<AtomicU32>, now_us: u64) -> Self {
-        let init_us = 100_000u32;
-        buffer_atomic.store(init_us, Ordering::Release);
-        Self {
-            floor_us: 45_000,
-            max_us: 250_000,
-            target_us: buffer_atomic,
-            last_ramp_up_us: now_us,
-            last_decay_us: now_us,
-            clean_since_us: now_us,
-        }
-    }
-
-    fn reset(&mut self, now_us: u64) {
-        self.target_us.store(100_000, Ordering::Release);
-        self.clean_since_us = now_us;
-        self.last_ramp_up_us = now_us;
-        self.last_decay_us = now_us;
-    }
-
-    fn on_client_feedback(
-        &mut self,
-        now_us: u64,
-        delta_underruns: u32,
-        delta_unrecovered: u32,
-        min_active_headroom_us: i32,
-    ) {
-        let cur = self.target_us.load(Ordering::Acquire);
-        // Ramp on any real mid-stream underrun or unrecovered packet drop (>= 1)
-        if delta_underruns > 0 || delta_unrecovered > 0 {
-            self.clean_since_us = now_us;
-            if now_us.saturating_sub(self.last_ramp_up_us) >= 1_500_000 {
-                let next = (cur + 25_000).min(self.max_us);
-                self.target_us.store(next, Ordering::Release);
-                self.last_ramp_up_us = now_us;
-            }
-        } else if min_active_headroom_us > 15_000
-            && now_us.saturating_sub(self.clean_since_us) >= 15_000_000
-            && now_us.saturating_sub(self.last_decay_us) >= 1_000_000
-        {
-            let next = cur.saturating_sub(1_000).max(self.floor_us);
-            self.target_us.store(next, Ordering::Release);
-            self.last_decay_us = now_us;
-        }
-    }
+struct NodeRuntimeStats {
+    hub_id: u64,
+    hub_name: String,
+    hub_role: String,
+    hub_ip: String,
+    buffer_us: AtomicU32,
+    trim_us: AtomicI32,
+    fec_recovered: AtomicU32,
+    fec_unrecovered: AtomicU32,
+    underruns: AtomicU32,
+    headroom_us: AtomicI32,
+    rtt_ms_bits: AtomicU32,
+    alpha_bits: AtomicU64,
+    theta_bits: AtomicU64,
+    rms_bits: AtomicU32,
+    output_device: Mutex<String>,
+    status_text: Mutex<String>,
 }
 
 struct AppState {
+    hub_id: u64,
+    hub_name: String,
+    stream_epoch: Arc<AtomicU64>,
+    global_trim_us: Arc<AtomicI32>,
     is_broadcasting: Arc<AtomicBool>,
     current_session: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     clock: MonoClock,
-    clients: Arc<Mutex<HashMap<u64, ConnectedClient>>>,
+    clients: Arc<Mutex<ConnectedClientTable>>,
     target_buffer_us: Arc<AtomicU32>,
     adaptive: Arc<Mutex<AdaptiveController>>,
     latest_rms_bits: Arc<AtomicU32>,
@@ -175,6 +172,10 @@ struct AppState {
     mirror_status: Arc<Mutex<String>>,
     port_8080_ok: Arc<AtomicBool>,
     port_8080_error: Arc<Mutex<Option<String>>>,
+    hub_directory: Arc<Mutex<HubDirectory>>,
+    node_is_connected: Arc<AtomicBool>,
+    node_is_connecting: Arc<AtomicBool>,
+    node_session: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 struct BroadcastGuard {
@@ -211,6 +212,52 @@ impl Drop for BroadcastGuard {
                     BroadcastStateEvent {
                         is_live: false,
                         status: "Broadcast Engine Stopped.".to_string(),
+                    },
+                );
+            }
+        }
+    }
+}
+
+struct NodeGuard {
+    session_active: Arc<AtomicBool>,
+    connected_flag: Arc<AtomicBool>,
+    connecting_flag: Arc<AtomicBool>,
+    current_session: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    app_handle: AppHandle,
+    emit_on_drop: bool,
+    exit_status: Option<Arc<NodeRuntimeStats>>,
+}
+
+impl Drop for NodeGuard {
+    fn drop(&mut self) {
+        self.session_active.store(false, Ordering::Release);
+        let mut cur_guard = self.current_session.lock().unwrap();
+        let is_current = cur_guard
+            .as_ref()
+            .map(|cur| Arc::ptr_eq(cur, &self.session_active))
+            .unwrap_or(false);
+        if is_current {
+            *cur_guard = None;
+            self.connected_flag.store(false, Ordering::Release);
+            self.connecting_flag.store(false, Ordering::Release);
+            if self.emit_on_drop {
+                let raw_status = self
+                    .exit_status
+                    .as_ref()
+                    .map(|s| s.status_text.lock().unwrap().clone())
+                    .unwrap_or_default();
+                let status = if raw_status.is_empty() || raw_status.starts_with("Locked to ") {
+                    "Receiver Disconnected.".to_string()
+                } else {
+                    raw_status
+                };
+                let _ = self.app_handle.emit(
+                    "node-state",
+                    NodeStateEvent {
+                        is_connected: false,
+                        is_connecting: false,
+                        status,
                     },
                 );
             }
@@ -425,12 +472,34 @@ fn detect_virtual_sink_mirror_target(capture_id: &str, capture_name: &str) -> Op
     fallback
 }
 
-#[derive(Clone)]
-struct SentHistorySlice {
-    seq: u64,
-    target_play_time: u64,
-    frames: u16,
-    adpcm4: Vec<u8>,
+fn write_stereo_frame(
+    byte_buf: &mut [u8],
+    idx: usize,
+    channels: usize,
+    bps: usize,
+    bytes_per_frame: usize,
+    sample_fmt: WasapiSampleFormat,
+    l: f32,
+    r: f32,
+) {
+    let base = idx * bytes_per_frame;
+    match channels {
+        1 => {
+            write_normalized_sample(&mut byte_buf[base..base + bps], sample_fmt, (l + r) * 0.5);
+        }
+        2 => {
+            write_normalized_sample(&mut byte_buf[base..base + bps], sample_fmt, l);
+            write_normalized_sample(&mut byte_buf[base + bps..base + 2 * bps], sample_fmt, r);
+        }
+        _ => {
+            write_normalized_sample(&mut byte_buf[base..base + bps], sample_fmt, l);
+            write_normalized_sample(&mut byte_buf[base + bps..base + 2 * bps], sample_fmt, r);
+            for ch in 2..channels {
+                let ch_off = base + ch * bps;
+                byte_buf[ch_off..ch_off + bps].fill(0);
+            }
+        }
+    }
 }
 
 fn spawn_local_pc_render(
@@ -540,36 +609,16 @@ fn spawn_local_pc_render(
                 }
 
                 engine.render(avail_frames, true, speaker_now, |idx, l, r| {
-                    let base = idx * bytes_per_frame;
-                    match channels {
-                        1 => {
-                            write_normalized_sample(
-                                &mut byte_buf[base..base + bps],
-                                sample_fmt,
-                                (l + r) * 0.5,
-                            );
-                        }
-                        2 => {
-                            write_normalized_sample(&mut byte_buf[base..base + bps], sample_fmt, l);
-                            write_normalized_sample(
-                                &mut byte_buf[base + bps..base + 2 * bps],
-                                sample_fmt,
-                                r,
-                            );
-                        }
-                        _ => {
-                            write_normalized_sample(&mut byte_buf[base..base + bps], sample_fmt, l);
-                            write_normalized_sample(
-                                &mut byte_buf[base + bps..base + 2 * bps],
-                                sample_fmt,
-                                r,
-                            );
-                            for ch in 2..channels {
-                                let ch_off = base + ch * bps;
-                                byte_buf[ch_off..ch_off + bps].fill(0);
-                            }
-                        }
-                    }
+                    write_stereo_frame(
+                        &mut byte_buf,
+                        idx,
+                        channels,
+                        bps,
+                        bytes_per_frame,
+                        sample_fmt,
+                        l,
+                        r,
+                    );
                 });
 
                 if render_client
@@ -586,7 +635,210 @@ fn spawn_local_pc_render(
     });
 }
 
-fn enumerate_local_ipv4_adapters() -> Vec<AdapterIpInfo> {
+fn spawn_windows_node_render(
+    session_active: Arc<AtomicBool>,
+    mono_clock: MonoClock,
+    clock_state: Arc<ClockState>,
+    pkt_rx: crossbeam_channel::Receiver<DecodedAudioFrame>,
+    stats: Arc<NodeRuntimeStats>,
+) -> crossbeam_channel::Receiver<Result<(), String>> {
+    let (init_tx, init_rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
+
+    std::thread::spawn(move || {
+        let _mmcss = MmcssGuard::boost_pro_audio();
+        if wasapi::initialize_mta().is_err() {
+            let _ = init_tx.try_send(Err("Failed to initialize Windows COM MTA.".to_string()));
+            return;
+        }
+
+        let mut first_init = true;
+        let mut smoothed_rms: f32 = 0.0;
+
+        while session_active.load(Ordering::Acquire) {
+            let Ok(device) = wasapi::get_default_device(&Direction::Render) else {
+                if first_init {
+                    let _ = init_tx
+                        .try_send(Err("No default Windows playback device found.".to_string()));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+
+            let out_id = device.get_id().unwrap_or_default();
+            let out_name = device
+                .get_friendlyname()
+                .unwrap_or_else(|_| "Default Windows Output".to_string());
+            *stats.output_device.lock().unwrap() = out_name;
+
+            let Ok(mut client) = device.get_iaudioclient() else {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+            let Ok(format) = client.get_mixformat() else {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+            let Some((sample_fmt, bps)) = detect_wasapi_format(&format) else {
+                if first_init {
+                    let _ = init_tx.try_send(Err(
+                        "Unsupported Windows playback mix format (requires 16-bit Int or 32-bit Float/Int)."
+                            .to_string(),
+                    ));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            };
+
+            let sample_rate = format.get_samplespersec();
+            let channels = format.get_nchannels() as usize;
+            if sample_rate == 0 || channels == 0 {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+
+            let (def_period, _) = client.get_periods().unwrap_or((100_000, 100_000));
+            let period_us = (def_period as f64) * 0.1;
+
+            if client
+                .initialize_client(
+                    &format,
+                    def_period.max(100_000),
+                    &Direction::Render,
+                    &ShareMode::Shared,
+                    true,
+                )
+                .is_err()
+            {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+
+            let Ok(h_event) = client.set_get_eventhandle() else {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+            let Ok(render_client) = client.get_audiorenderclient() else {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+            if client.start_stream().is_err() {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+
+            let _stream_guard = StreamGuard { client };
+            if first_init {
+                let _ = init_tx.try_send(Ok(()));
+                first_init = false;
+            }
+
+            let mut engine = PlayoutEngine::new(pkt_rx.clone(), sample_rate);
+            let bytes_per_frame = channels * bps;
+            let max_frames = _stream_guard.client.get_bufferframecount().unwrap_or(2048) as usize;
+            let mut byte_buf = vec![0u8; max_frames * bytes_per_frame];
+            let mut last_dev_check = Instant::now();
+
+            while session_active.load(Ordering::Acquire) {
+                let _ = h_event.wait_for_event(50);
+                if !session_active.load(Ordering::Acquire) {
+                    break;
+                }
+
+                // Rebind cleanly if the user switches default playback device (speakers <-> headphones)
+                if last_dev_check.elapsed() >= Duration::from_millis(300) {
+                    last_dev_check = Instant::now();
+                    if let Ok(cur_dev) = wasapi::get_default_device(&Direction::Render) {
+                        if cur_dev.get_id().ok().as_deref() != Some(out_id.as_str()) {
+                            break;
+                        }
+                    }
+                }
+
+                let Ok(avail) = _stream_guard.client.get_available_space_in_frames() else {
+                    break;
+                };
+                let avail_frames = avail as usize;
+                if avail_frames == 0 {
+                    continue;
+                }
+
+                let padding = _stream_guard.client.get_current_padding().unwrap_or(0) as f64;
+                let hw_latency_us =
+                    (padding / sample_rate.max(1) as f64) * 1_000_000.0 + period_us * 0.5;
+                let master_now = clock_state.master_now_us(&mono_clock);
+                let trim_us = stats.trim_us.load(Ordering::Acquire);
+                let speaker_now = speaker_time_for_trim(master_now, hw_latency_us, trim_us);
+
+                let needed_bytes = avail_frames * bytes_per_frame;
+                if byte_buf.len() < needed_bytes {
+                    byte_buf.resize(needed_bytes, 0);
+                }
+
+                let mut sum_sq: f32 = 0.0;
+                engine.render(avail_frames, true, speaker_now, |idx, l, r| {
+                    sum_sq += l * l + r * r;
+                    write_stereo_frame(
+                        &mut byte_buf,
+                        idx,
+                        channels,
+                        bps,
+                        bytes_per_frame,
+                        sample_fmt,
+                        l,
+                        r,
+                    );
+                });
+
+                let block_rms = (sum_sq / (avail_frames * 2).max(1) as f32)
+                    .sqrt()
+                    .clamp(0.0, 1.0);
+                smoothed_rms = (smoothed_rms * 0.45 + block_rms * 0.55).clamp(0.0, 1.0);
+                stats
+                    .rms_bits
+                    .store(smoothed_rms.to_bits(), Ordering::Relaxed);
+                stats.underruns.store(engine.underruns, Ordering::Relaxed);
+                stats
+                    .headroom_us
+                    .store(engine.queue_headroom_us, Ordering::Relaxed);
+
+                if render_client
+                    .write_to_device(avail_frames, bytes_per_frame, &byte_buf[..needed_bytes], None)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+
+            if session_active.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+
+    init_rx
+}
+
+#[derive(Clone)]
+struct RawAdapterIpv4 {
+    name: String,
+    ip: Ipv4Addr,
+    prefix_len: u8,
+}
+
+fn compute_ipv4_broadcast(ip: Ipv4Addr, prefix_len: u8) -> Ipv4Addr {
+    let mask = if prefix_len == 0 {
+        0
+    } else if prefix_len >= 32 {
+        u32::MAX
+    } else {
+        !0u32 << (32 - prefix_len)
+    };
+    Ipv4Addr::from((u32::from(ip) & mask) | !mask)
+}
+
+fn enumerate_local_ipv4_raw() -> Vec<RawAdapterIpv4> {
     let mut results = Vec::new();
 
     unsafe {
@@ -631,10 +883,15 @@ fn enumerate_local_ipv4_adapters() -> Vec<AdapterIpInfo> {
                         if ipv4.is_loopback() || ipv4.is_link_local() {
                             continue;
                         }
-                        results.push(AdapterIpInfo {
+                        let prefix_len = if ua.OnLinkPrefixLength <= 32 {
+                            ua.OnLinkPrefixLength
+                        } else {
+                            24
+                        };
+                        results.push(RawAdapterIpv4 {
                             name: adapter_name.clone(),
-                            ip: ipv4.to_string(),
-                            is_hotspot_or_lan: ipv4.is_private(),
+                            ip: ipv4,
+                            prefix_len,
                         });
                     }
                 }
@@ -647,16 +904,29 @@ fn enumerate_local_ipv4_adapters() -> Vec<AdapterIpInfo> {
             if sock.connect("8.8.8.8:80").is_ok() {
                 if let Ok(IpAddr::V4(v4)) = sock.local_addr().map(|a| a.ip()) {
                     if !v4.is_loopback() {
-                        results.push(AdapterIpInfo {
+                        results.push(RawAdapterIpv4 {
                             name: "Primary Route".to_string(),
-                            ip: v4.to_string(),
-                            is_hotspot_or_lan: v4.is_private(),
+                            ip: v4,
+                            prefix_len: 24,
                         });
                     }
                 }
             }
         }
     }
+
+    results
+}
+
+fn enumerate_local_ipv4_adapters() -> Vec<AdapterIpInfo> {
+    let mut results: Vec<AdapterIpInfo> = enumerate_local_ipv4_raw()
+        .into_iter()
+        .map(|a| AdapterIpInfo {
+            name: a.name,
+            ip: a.ip.to_string(),
+            is_hotspot_or_lan: a.ip.is_private(),
+        })
+        .collect();
 
     results.sort_by(|a, b| {
         b.is_hotspot_or_lan
@@ -665,6 +935,45 @@ fn enumerate_local_ipv4_adapters() -> Vec<AdapterIpInfo> {
             .then_with(|| a.ip.cmp(&b.ip))
     });
     results
+}
+
+fn build_windows_discovery_targets() -> Vec<String> {
+    let mut targets = vec!["255.255.255.255:8080".to_string()];
+    for adapter in enumerate_local_ipv4_raw() {
+        let bcast = compute_ipv4_broadcast(adapter.ip, adapter.prefix_len);
+        let bcast_target = format!("{}:8080", bcast);
+        if !targets.contains(&bcast_target) {
+            targets.push(bcast_target);
+        }
+        if adapter.ip.is_private() {
+            let [a, b, c, _] = adapter.ip.octets();
+            let gw_target = format!("{a}.{b}.{c}.1:8080");
+            if !targets.contains(&gw_target) {
+                targets.push(gw_target);
+            }
+        }
+    }
+    targets
+}
+
+fn hub_role_label(role: HubRole) -> &'static str {
+    match role {
+        HubRole::DesktopHub => "DesktopHub",
+        HubRole::MobilePlaybackHub => "MobilePlaybackHub",
+        HubRole::MobileMicHub => "MobileMicHub",
+    }
+}
+
+fn hub_summary_to_event(h: &HubSummary) -> DiscoveredHubEvent {
+    DiscoveredHubEvent {
+        hub_id: h.hub_id,
+        hub_name: h.hub_name.clone(),
+        hub_role: hub_role_label(h.hub_role).to_string(),
+        ip: h.addr.ip().to_string(),
+        stream_epoch: h.stream_epoch,
+        active_clients: h.active_clients,
+        buffer_ms: h.playout_buffer_us as f64 / 1000.0,
+    }
 }
 
 fn query_idle_audio_preflight() -> (String, String) {
@@ -731,6 +1040,13 @@ fn get_hub_preflight(state: State<AppState>) -> HubPreflight {
 }
 
 #[command]
+fn set_global_trim(state: State<AppState>, trim_us: i32) -> Result<i32, String> {
+    let clamped = trim_us.clamp(-50_000, 50_000);
+    state.global_trim_us.store(clamped, Ordering::Release);
+    Ok(clamped)
+}
+
+#[command]
 fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<String, String> {
     if state
         .is_broadcasting
@@ -740,11 +1056,22 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
         return Ok("Broadcast is already running.".to_string());
     }
 
+    // Stop node receiver cleanly if it happened to be active
+    if let Some(node_tok) = state.node_session.lock().unwrap().take() {
+        node_tok.store(false, Ordering::Release);
+    }
+    state.node_is_connected.store(false, Ordering::Release);
+    state.node_is_connecting.store(false, Ordering::Release);
+
+    state.clients.lock().unwrap().clear();
     state.adaptive.lock().unwrap().reset(state.clock.now_us());
     state
         .latest_rms_bits
         .store(0.0f32.to_bits(), Ordering::Release);
     state.compact_fec_active.store(false, Ordering::Release);
+
+    let epoch = state.stream_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    let hub_id = state.hub_id;
 
     let session_active = Arc::new(AtomicBool::new(true));
     {
@@ -816,7 +1143,6 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                 .unwrap_or_else(|_| "Default Playback Device".to_string());
             *producer_capture_name.lock().unwrap() = cap_name.clone();
 
-            // Manage local PC mirror cleanly when switching into or away from a virtual sink
             match detect_virtual_sink_mirror_target(&cap_id, &cap_name) {
                 Some(physical) => {
                     if let Ok(phys_id) = physical.get_id() {
@@ -935,7 +1261,6 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                     break;
                 }
 
-                // Detect Windows default output device change mid-broadcast every ~300 ms
                 if last_device_check.elapsed() >= Duration::from_millis(300) {
                     last_device_check = Instant::now();
                     if let Ok(cur_dev) = wasapi::get_default_device(&Direction::Render) {
@@ -983,9 +1308,6 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                         samples: batch_samples,
                     });
                 } else if !device_failed && now_us.saturating_sub(last_audio_push_us) >= 30_000 {
-                    // WASAPI loopback goes silent when Windows has no active audio stream;
-                    // emit continuous silent keepalive frames so clients never suffer >250ms
-                    // gaps or false adaptive buffer ramps.
                     if now_us.saturating_sub(last_audio_push_us) > 250_000 {
                         last_audio_push_us = now_us.saturating_sub(40_000);
                     }
@@ -1033,25 +1355,21 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
 
     ui_guard.emit_on_drop = true;
 
-    // CONSUMER / PACING THREAD: Slewed Adaptive Lookahead (zero step jumps) + Auto FEC
+    // CONSUMER / PACING THREAD: Protocol v2 PacketEncoderSession + Slewed Adaptive Lookahead
     let consumer_session = session_active.clone();
     std::thread::spawn(move || {
         let _mmcss = MmcssGuard::boost_pro_audio();
         let _guard = ui_guard;
 
-        const FRAMES_SINGLE_HIFI: usize = 160;
-        const FRAMES_MULTI_HIFI: usize = 240; // 200 pps: lossless PCM16 + 1x FEC fits < 1280B MTU
-        const FRAMES_COMPACT_FEC: usize = 320; // 150 pps: ADPCM4 + 2x FEC fits < 1280B MTU
-        const FRAMES_SWARM_COMPACT: usize = 360; // 133 pps for 8+ clients: 3x ADPCM4 fits < 1280B MTU
         const MAX_BUFFER_SLEW_PER_PKT_US: f64 = 3.0; // ~900 µs/sec smooth slew — zero timeline gaps!
 
-        let mut sequence_number: u64 = 0;
+        let mut encoder = PacketEncoderSession::new(hub_id, epoch, false);
         let mut anchor_us: Option<f64> = None;
         let mut last_sample_rate: u32 = 0;
         let mut smoothed_buffer_us: f64 = target_buffer_us.load(Ordering::Acquire) as f64;
         let mut client_snapshot: Vec<SocketAddr> = Vec::with_capacity(32);
-        let mut fec_ring: VecDeque<SentHistorySlice> = VecDeque::with_capacity(4);
-        let mut carry_samples: Vec<f32> = Vec::with_capacity(FRAMES_SWARM_COMPACT * 2);
+        let mut carry_samples: Vec<f32> =
+            Vec::with_capacity(PacketEncoderSession::FRAMES_SWARM_COMPACT * 2);
         let mut smoothed_rms: f32 = 0.0;
 
         while consumer_session.load(Ordering::Acquire) {
@@ -1069,7 +1387,6 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                     carry_samples.extend_from_slice(&batch.samples);
                     let carry_frames = carry_samples.len() / 2;
 
-                    // Compute batch RMS peak for live UI meter
                     let sum_sq: f32 = batch.samples.iter().map(|s| s * s).sum();
                     let batch_rms = (sum_sq / batch.samples.len() as f32).sqrt().clamp(0.0, 1.0);
                     smoothed_rms = (smoothed_rms * 0.45 + batch_rms * 0.55).clamp(0.0, 1.0);
@@ -1077,30 +1394,16 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
 
                     let (client_count, drops_seen) = {
                         let now = hub_clock.now_us();
-                        let mut map = clients.lock().unwrap();
-                        map.retain(|_, c| now.saturating_sub(c.last_seen_us) < CLIENT_TIMEOUT_US);
-                        client_snapshot.clear();
-                        client_snapshot.extend(map.values().map(|c| c.audio_target));
-                        let drops = map.values().any(|c| {
-                            c.last_unrecovered_drop_us > 0
-                                && now.saturating_sub(c.last_unrecovered_drop_us)
-                                    < DROP_RECOVERY_WINDOW_US
-                        });
-                        (client_snapshot.len(), drops)
+                        clients
+                            .lock()
+                            .unwrap()
+                            .prune_and_snapshot(now, &mut client_snapshot)
                     };
 
-                    let use_compact_fec = client_count >= 3 || drops_seen;
+                    let (frames_per_pkt, use_compact_fec) =
+                        encoder.framing_for(client_count, drops_seen);
                     compact_fec_active.store(use_compact_fec, Ordering::Relaxed);
 
-                    let frames_per_pkt = if client_count >= 8 {
-                        FRAMES_SWARM_COMPACT
-                    } else if use_compact_fec {
-                        FRAMES_COMPACT_FEC
-                    } else if client_count >= 2 {
-                        FRAMES_MULTI_HIFI
-                    } else {
-                        FRAMES_SINGLE_HIFI
-                    };
                     let samples_per_pkt = frames_per_pkt * 2;
                     let usable_len = (carry_samples.len() / samples_per_pkt) * samples_per_pkt;
                     if usable_len == 0 {
@@ -1124,7 +1427,6 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                     for chunk in carry_samples[..usable_len].chunks_exact(samples_per_pkt) {
                         let chunk_frames = chunk.len() / 2;
 
-                        // Slew playout lookahead smoothly (±3 µs per packet = ±900 ppm)
                         let diff = goal_buffer_us - smoothed_buffer_us;
                         if diff.abs() <= MAX_BUFFER_SLEW_PER_PKT_US {
                             smoothed_buffer_us = goal_buffer_us;
@@ -1133,10 +1435,11 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                         }
 
                         let target_play_time = (cur_anchor + smoothed_buffer_us).round() as u64;
+                        let seq = encoder.sequence_number();
 
                         if mirror_is_on {
                             let _ = local_tx.try_send(DecodedAudioFrame {
-                                sequence_number,
+                                sequence_number: seq,
                                 target_play_time,
                                 sample_rate: batch.sample_rate,
                                 channels: 2,
@@ -1144,45 +1447,16 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                             });
                         }
 
-                        let adpcm_cur = encode_adpcm4_stereo(chunk);
+                        let wire_pkt = encoder.encode_chunk(
+                            chunk,
+                            batch.sample_rate,
+                            target_play_time,
+                            use_compact_fec,
+                        );
                         if !client_snapshot.is_empty() {
-                            let (primary_encoding, primary_data, fec_depth) = if use_compact_fec {
-                                (AudioEncoding::Adpcm4, adpcm_cur.clone(), 2usize)
-                            } else {
-                                (AudioEncoding::Pcm16, encode_pcm16(chunk), 1usize)
-                            };
-
-                            let mut fec_slices = Vec::with_capacity(fec_depth);
-                            for back in fec_ring.iter().rev().take(fec_depth) {
-                                let seq_diff = sequence_number.saturating_sub(back.seq);
-                                if (1..=3).contains(&seq_diff) {
-                                    fec_slices.push(FecSlice {
-                                        seq_offset: seq_diff as u8,
-                                        target_offset_us: target_play_time
-                                            .saturating_sub(back.target_play_time)
-                                            .min(u32::MAX as u64)
-                                            as u32,
-                                        frames: back.frames,
-                                        encoding: AudioEncoding::Adpcm4,
-                                        data: back.adpcm4.clone(),
-                                    });
-                                }
-                            }
-
-                            let packet = AudioPacket {
-                                sequence_number,
-                                target_play_time,
-                                sample_rate: batch.sample_rate,
-                                channels: 2,
-                                primary_frames: chunk_frames as u16,
-                                primary_encoding,
-                                primary_data,
-                                fec_slices,
-                            };
-
-                            if let Ok(bytes) = bincode::serialize(&packet) {
+                            if let Ok(bytes) = bincode::serialize(&wire_pkt) {
                                 let n = client_snapshot.len();
-                                let start_idx = (sequence_number as usize) % n;
+                                let start_idx = (seq as usize) % n;
                                 for offset in 0..n {
                                     let addr = client_snapshot[(start_idx + offset) % n];
                                     let _ = socket.send_to(&bytes, addr);
@@ -1190,17 +1464,6 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                             }
                         }
 
-                        if fec_ring.len() >= 3 {
-                            fec_ring.pop_front();
-                        }
-                        fec_ring.push_back(SentHistorySlice {
-                            seq: sequence_number,
-                            target_play_time,
-                            frames: chunk_frames as u16,
-                            adpcm4: adpcm_cur,
-                        });
-
-                        sequence_number += 1;
                         cur_anchor +=
                             (chunk_frames as f64 / batch.sample_rate as f64) * 1_000_000.0;
                     }
@@ -1210,7 +1473,6 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                 }
 
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    // Keep carry_samples/anchor intact briefly during device rebinds
                     smoothed_rms *= 0.7;
                     latest_rms_bits.store(smoothed_rms.to_bits(), Ordering::Relaxed);
                 }
@@ -1218,6 +1480,20 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                     break;
                 }
+            }
+        }
+
+        // Send Protocol v2 Goodbye burst so receivers immediately drop from HubDirectory
+        let goodbye = encoder.build_goodbye_packet();
+        if let Ok(bytes) = bincode::serialize(&goodbye) {
+            let now = hub_clock.now_us();
+            let _ = clients
+                .lock()
+                .unwrap()
+                .prune_and_snapshot(now, &mut client_snapshot);
+            for addr in &client_snapshot {
+                let _ = socket.send_to(&bytes, addr);
+                let _ = socket.send_to(&bytes, addr);
             }
         }
     });
@@ -1246,6 +1522,26 @@ fn stop_broadcast(app_handle: AppHandle, state: State<AppState>) -> String {
     *state.active_capture_device.lock().unwrap() = String::new();
     *state.mirror_status.lock().unwrap() = "Idle".to_string();
 
+    // Also broadcast an immediate Goodbye packet if any clients are active
+    let addrs: Vec<SocketAddr> = state
+        .clients
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.audio_target)
+        .collect();
+    if !addrs.is_empty() {
+        if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
+            let epoch = state.stream_epoch.load(Ordering::Acquire);
+            let goodbye = build_goodbye_packet(state.hub_id, epoch);
+            if let Ok(bytes) = bincode::serialize(&goodbye) {
+                for addr in addrs {
+                    let _ = sock.send_to(&bytes, addr);
+                }
+            }
+        }
+    }
+
     let msg = "Broadcast Engine Stopped.".to_string();
     let _ = app_handle.emit(
         "broadcast-state",
@@ -1257,10 +1553,611 @@ fn stop_broadcast(app_handle: AppHandle, state: State<AppState>) -> String {
     msg
 }
 
+fn drain_tokio_udp_socket(socket: &UdpSocket) {
+    let mut drain = [0u8; 2048];
+    while socket.try_recv_from(&mut drain).is_ok() {}
+}
+
+#[command]
+async fn scan_hubs(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DiscoveredHubEvent>, String> {
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("Failed to bind discovery socket: {}", e))?;
+    sock.set_broadcast(true).map_err(|e| e.to_string())?;
+    tune_tokio_udp_socket(&sock, Some(131_072), Some(131_072), Some(DSCP_EF_TOS));
+
+    let targets = build_windows_discovery_targets();
+    let clock = MonoClock::new();
+    let sent_t1 = clock.now_us();
+    let ping = SyncPing {
+        protocol_version: PROTOCOL_VERSION,
+        target_hub_id: 0,
+        client_send_time: sent_t1,
+        client_id: 0,
+        underruns: 0,
+        drops_recovered: 0,
+        drops_unrecovered: 0,
+        queue_headroom_us: 0,
+    };
+    let ping_bytes = bincode::serialize(&ping).map_err(|e| e.to_string())?;
+
+    drain_tokio_udp_socket(&sock);
+    for t in &targets {
+        let _ = sock.send_to(&ping_bytes, t.as_str()).await;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(450);
+    let mut buf = [0u8; 1024];
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline - now;
+        match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+            Ok(Ok((len, addr))) => {
+                if let Ok(pong) = bincode::deserialize::<SyncPong>(&buf[..len]) {
+                    if pong.protocol_version == PROTOCOL_VERSION
+                        && pong.client_send_time == sent_t1
+                    {
+                        let now_us = state.clock.now_us();
+                        state
+                            .hub_directory
+                            .lock()
+                            .unwrap()
+                            .ingest_pong(&pong, addr, now_us);
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let list: Vec<DiscoveredHubEvent> = {
+        let mut dir = state.hub_directory.lock().unwrap();
+        dir.prune_expired(state.clock.now_us());
+        dir.list().iter().map(hub_summary_to_event).collect()
+    };
+    let _ = app_handle.emit("hubs-discovered", &list);
+    Ok(list)
+}
+
+#[command]
+async fn start_node_receiver(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    hub_id: Option<u64>,
+) -> Result<String, String> {
+    if state
+        .node_is_connecting
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return Ok("Receiver is already connecting.".to_string());
+    }
+    if state.node_is_connected.load(Ordering::Acquire) {
+        state.node_is_connecting.store(false, Ordering::Release);
+        return Ok("Receiver is already connected.".to_string());
+    }
+
+    // Stop Hub broadcast cleanly if it was active
+    if state.is_broadcasting.load(Ordering::Acquire) {
+        let _ = stop_broadcast(app_handle.clone(), state.clone());
+    }
+
+    let session_active = Arc::new(AtomicBool::new(true));
+    {
+        let mut cur = state.node_session.lock().unwrap();
+        if let Some(prev) = cur.take() {
+            prev.store(false, Ordering::Release);
+        }
+        *cur = Some(session_active.clone());
+    }
+
+    let mut guard = NodeGuard {
+        session_active: session_active.clone(),
+        connected_flag: state.node_is_connected.clone(),
+        connecting_flag: state.node_is_connecting.clone(),
+        current_session: state.node_session.clone(),
+        app_handle: app_handle.clone(),
+        emit_on_drop: false,
+        exit_status: None,
+    };
+
+    // Bind audio receiver socket on :8081 early so port conflicts surface cleanly
+    let std_audio_sock = bind_reuse_udp_socket("0.0.0.0:8081").map_err(|e| {
+        format!(
+            "Failed to bind UDP port 8081 (is another AudioSync receiver running?): {}",
+            e
+        )
+    })?;
+    std_audio_sock
+        .set_nonblocking(true)
+        .map_err(|e| e.to_string())?;
+    let audio_socket = UdpSocket::from_std(std_audio_sock).map_err(|e| e.to_string())?;
+    tune_tokio_udp_socket(&audio_socket, Some(1_048_576), None, Some(DSCP_EF_TOS));
+
+    let sync_socket = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("Failed to bind sync socket: {}", e))?;
+    sync_socket.set_broadcast(true).map_err(|e| e.to_string())?;
+    tune_tokio_udp_socket(&sync_socket, Some(262_144), Some(262_144), Some(DSCP_EF_TOS));
+
+    let mono_clock = MonoClock::new();
+    let mut seed = mono_clock.wall_epoch_us()
+        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (&guard as *const _ as u64);
+    seed ^= seed >> 30;
+    seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    seed ^= seed >> 27;
+    seed = seed.wrapping_mul(0x94D0_49BB_1331_11EB);
+    let client_id = (seed ^ (seed >> 31)).max(1);
+
+    let wanted_hub_id = hub_id.unwrap_or(0);
+    let mut discovery_targets = build_windows_discovery_targets();
+    if wanted_hub_id != 0 {
+        if let Some(summary) = state.hub_directory.lock().unwrap().get(wanted_hub_id) {
+            let direct = summary.addr.to_string();
+            if !discovery_targets.contains(&direct) {
+                discovery_targets.insert(0, direct);
+            }
+        }
+    }
+
+    // 1. Discover target Hub and verify matching Protocol v2 SyncPong
+    let mut locked_pong: Option<(SocketAddr, SyncPong)> = None;
+    let mut rx_buf = [0u8; 1024];
+
+    for attempt in 0..25 {
+        if !session_active.load(Ordering::Acquire) {
+            return Err("Connection cancelled.".to_string());
+        }
+        drain_tokio_udp_socket(&sync_socket);
+
+        let sent_t1 = mono_clock.local_now_us();
+        let sent_t1_u64 = sent_t1.round() as u64;
+        let ping = SyncPing {
+            protocol_version: PROTOCOL_VERSION,
+            target_hub_id: wanted_hub_id,
+            client_send_time: sent_t1_u64,
+            client_id,
+            underruns: 0,
+            drops_recovered: 0,
+            drops_unrecovered: 0,
+            queue_headroom_us: 0,
+        };
+        if let Ok(bytes) = bincode::serialize(&ping) {
+            if attempt % 3 == 0 {
+                for t in &discovery_targets {
+                    let _ = sync_socket.send_to(&bytes, t.as_str()).await;
+                }
+            } else if let Some(first) = discovery_targets.first() {
+                let _ = sync_socket.send_to(&bytes, first.as_str()).await;
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(140);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline - now, sync_socket.recv_from(&mut rx_buf)).await {
+                Ok(Ok((len, src_addr))) => {
+                    if let Ok(pong) = bincode::deserialize::<SyncPong>(&rx_buf[..len]) {
+                        if pong.protocol_version == PROTOCOL_VERSION
+                            && pong.client_send_time == sent_t1_u64
+                            && (wanted_hub_id == 0 || pong.hub_id == wanted_hub_id)
+                        {
+                            locked_pong = Some((src_addr, pong));
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        if locked_pong.is_some() {
+            break;
+        }
+    }
+
+    let Some((hub_addr, first_pong)) = locked_pong else {
+        return Err(
+            "No Protocol v2 Hub found on LAN/Hotspot. Check firewall (UDP 8080) or start a Hub."
+                .to_string(),
+        );
+    };
+
+    let locked_hub_id = first_pong.hub_id;
+    let locked_hub_name = clamp_hub_name(&first_pong.hub_name);
+    let locked_hub_role = hub_role_label(first_pong.hub_role).to_string();
+    let locked_hub_ip = hub_addr.ip().to_string();
+
+    {
+        let now_us = state.clock.now_us();
+        state
+            .hub_directory
+            .lock()
+            .unwrap()
+            .ingest_pong(&first_pong, hub_addr, now_us);
+    }
+
+    // Hole-punch Windows Defender Firewall stateful UDP return path from :8081 -> hub_addr
+    let punch_ping = SyncPing {
+        protocol_version: PROTOCOL_VERSION,
+        target_hub_id: 0,
+        client_send_time: mono_clock.now_us(),
+        client_id,
+        underruns: 0,
+        drops_recovered: 0,
+        drops_unrecovered: 0,
+        queue_headroom_us: 0,
+    };
+    if let Ok(punch_bytes) = bincode::serialize(&punch_ping) {
+        let _ = audio_socket.send_to(&punch_bytes, hub_addr).await;
+    }
+
+    // 2. Fast unicast clock calibration (24 pings, draining stale packets, verifying client_send_time)
+    let mut cal_samples: Vec<(f64, f64, f64)> = Vec::with_capacity(24);
+    let mut latest_buf_us = first_pong.playout_buffer_us;
+    let mut latest_trim_us = first_pong.trim_us;
+    let mut latest_epoch = first_pong.stream_epoch;
+
+    for _ in 0..24 {
+        if !session_active.load(Ordering::Acquire) {
+            return Err("Connection cancelled.".to_string());
+        }
+        drain_tokio_udp_socket(&sync_socket);
+
+        let t1 = mono_clock.local_now_us();
+        let t1_u64 = t1.round() as u64;
+        let ping = SyncPing {
+            protocol_version: PROTOCOL_VERSION,
+            target_hub_id: locked_hub_id,
+            client_send_time: t1_u64,
+            client_id,
+            underruns: 0,
+            drops_recovered: 0,
+            drops_unrecovered: 0,
+            queue_headroom_us: 0,
+        };
+        if let Ok(bytes) = bincode::serialize(&ping) {
+            let _ = sync_socket.send_to(&bytes, hub_addr).await;
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline - now, sync_socket.recv_from(&mut rx_buf)).await {
+                Ok(Ok((len, _))) => {
+                    let t4 = mono_clock.local_now_us();
+                    if let Ok(pong) = bincode::deserialize::<SyncPong>(&rx_buf[..len]) {
+                        if pong.protocol_version == PROTOCOL_VERSION
+                            && pong.hub_id == locked_hub_id
+                            && pong.client_send_time == t1_u64
+                        {
+                            let t2 = pong.master_recv_time as f64;
+                            let t3 = pong.master_send_time as f64;
+                            let rtt = ((t4 - t1) - (t3 - t2)).max(0.0);
+                            let offset = ((t2 - t1) + (t3 - t4)) / 2.0;
+                            cal_samples.push((rtt, t1, offset));
+                            latest_buf_us = pong.playout_buffer_us;
+                            latest_trim_us = pong.trim_us;
+                            latest_epoch = pong.stream_epoch;
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let (best_samples, init_theta, init_latency_ms) =
+        NodeClockEstimator::calibrate_initial(&cal_samples).ok_or_else(|| {
+            "Clock calibration failed: Hub stopped responding during handshake.".to_string()
+        })?;
+    let t0 = best_samples[0].1;
+    let clock_state = Arc::new(ClockState::new(t0, 1.0, init_theta));
+    let mut clock_est = NodeClockEstimator::from_initial_samples(
+        t0,
+        &best_samples,
+        init_theta,
+        locked_hub_id,
+        latest_epoch,
+    );
+
+    let status_msg = format!("Locked to {}", locked_hub_name);
+    let node_stats = Arc::new(NodeRuntimeStats {
+        hub_id: locked_hub_id,
+        hub_name: locked_hub_name.clone(),
+        hub_role: locked_hub_role.clone(),
+        hub_ip: locked_hub_ip.clone(),
+        buffer_us: AtomicU32::new(latest_buf_us),
+        trim_us: AtomicI32::new(latest_trim_us),
+        fec_recovered: AtomicU32::new(0),
+        fec_unrecovered: AtomicU32::new(0),
+        underruns: AtomicU32::new(0),
+        headroom_us: AtomicI32::new(0),
+        rtt_ms_bits: AtomicU32::new((init_latency_ms as f32).to_bits()),
+        alpha_bits: AtomicU64::new(1.0f64.to_bits()),
+        theta_bits: AtomicU64::new(init_theta.to_bits()),
+        rms_bits: AtomicU32::new(0.0f32.to_bits()),
+        output_device: Mutex::new("Default Windows Output (WASAPI)".to_string()),
+        status_text: Mutex::new(status_msg.clone()),
+    });
+
+    // 3. Start Windows WASAPI Node Renderer (with MMCSS Pro Audio + real padding latency)
+    let (pkt_tx, pkt_rx) = crossbeam_channel::bounded::<DecodedAudioFrame>(256);
+    let init_rx = spawn_windows_node_render(
+        session_active.clone(),
+        mono_clock,
+        clock_state.clone(),
+        pkt_rx,
+        node_stats.clone(),
+    );
+
+    match init_rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err("Timed out initializing Windows WASAPI audio playback.".to_string())
+        }
+    }
+
+    state.node_is_connecting.store(false, Ordering::Release);
+    state.node_is_connected.store(true, Ordering::Release);
+    guard.exit_status = Some(node_stats.clone());
+    guard.emit_on_drop = true;
+
+    let _ = app_handle.emit(
+        "node-state",
+        NodeStateEvent {
+            is_connected: true,
+            is_connecting: false,
+            status: status_msg.clone(),
+        },
+    );
+
+    // 4. Spawn Audio RX loop (:8081)
+    let rx_session = session_active.clone();
+    let rx_stats = node_stats.clone();
+    let rx_hub_dir = state.hub_directory.clone();
+    let rx_handle = app_handle.clone();
+    let rx_clock = state.clock;
+    tokio::spawn(async move {
+        let mut guard_stream = StreamGuard::new(locked_hub_id);
+        let mut fec = FecReceiver::new();
+        let mut decoded = Vec::with_capacity(8);
+        let mut buf = [0u8; 4096];
+
+        while rx_session.load(Ordering::Acquire) {
+            match tokio::time::timeout(Duration::from_millis(250), audio_socket.recv_from(&mut buf))
+                .await
+            {
+                Ok(Ok((len, _))) => {
+                    if let Ok(wire) = bincode::deserialize::<WirePacket>(&buf[..len]) {
+                        match wire {
+                            WirePacket::Audio(pkt) => {
+                                match guard_stream.validate_audio(&pkt, &mut fec) {
+                                    PacketAccept::Accepted
+                                    | PacketAccept::EpochAdvanced { .. } => {
+                                        fec.ingest(&pkt, &mut decoded);
+                                        rx_stats
+                                            .fec_recovered
+                                            .store(fec.drops_recovered, Ordering::Relaxed);
+                                        rx_stats
+                                            .fec_unrecovered
+                                            .store(fec.drops_unrecovered, Ordering::Relaxed);
+                                        for frame in decoded.drain(..) {
+                                            let _ = pkt_tx.try_send(frame);
+                                        }
+                                    }
+                                    PacketAccept::RejectedVersion
+                                    | PacketAccept::RejectedHub
+                                    | PacketAccept::RejectedStaleEpoch => {}
+                                }
+                            }
+                            WirePacket::Goodbye {
+                                protocol_version,
+                                hub_id,
+                                stream_epoch,
+                            } => {
+                                let hub_list = {
+                                    let mut dir = rx_hub_dir.lock().unwrap();
+                                    dir.on_goodbye(protocol_version, hub_id, stream_epoch);
+                                    dir.prune_expired(rx_clock.now_us());
+                                    dir.list()
+                                        .iter()
+                                        .map(hub_summary_to_event)
+                                        .collect::<Vec<_>>()
+                                };
+                                let _ = rx_handle.emit("hubs-discovered", &hub_list);
+                                if guard_stream.is_matching_goodbye(
+                                    protocol_version,
+                                    hub_id,
+                                    stream_epoch,
+                                ) {
+                                    *rx_stats.status_text.lock().unwrap() =
+                                        "Hub ended the broadcast.".to_string();
+                                    rx_session.store(false, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Err(_)) => {
+                    *rx_stats.status_text.lock().unwrap() =
+                        "Audio socket closed; receiver disconnected.".to_string();
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+    });
+
+    // 5. Spawn Sync & 8 Hz Node Telemetry task
+    let sync_session = session_active.clone();
+    let sync_stats = node_stats.clone();
+    let sync_handle = app_handle.clone();
+    let sync_hub_dir = state.hub_directory.clone();
+    let sync_sys_clock = state.clock;
+    let sync_connected_flag = state.node_is_connected.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let mut buf = [0u8; 1024];
+        let mut last_ping = Instant::now() - Duration::from_secs(1);
+        let mut ticker = tokio::time::interval(Duration::from_millis(125)); // 8 Hz UI telemetry
+
+        while sync_session.load(Ordering::Acquire) {
+            ticker.tick().await;
+            if !sync_session.load(Ordering::Acquire) {
+                break;
+            }
+
+            let ping_interval = if clock_est.burst_remaining() > 0 {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_millis(350)
+            };
+
+            if last_ping.elapsed() >= ping_interval {
+                last_ping = Instant::now();
+                drain_tokio_udp_socket(&sync_socket);
+
+                let t1 = mono_clock.local_now_us();
+                let t1_u64 = t1.round() as u64;
+                let ping = SyncPing {
+                    protocol_version: PROTOCOL_VERSION,
+                    target_hub_id: locked_hub_id,
+                    client_send_time: t1_u64,
+                    client_id,
+                    underruns: sync_stats.underruns.load(Ordering::Relaxed),
+                    drops_recovered: sync_stats.fec_recovered.load(Ordering::Relaxed),
+                    drops_unrecovered: sync_stats.fec_unrecovered.load(Ordering::Relaxed),
+                    queue_headroom_us: sync_stats.headroom_us.load(Ordering::Relaxed),
+                };
+                if let Ok(bytes) = bincode::serialize(&ping) {
+                    let _ = sync_socket.send_to(&bytes, hub_addr).await;
+                }
+
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(90);
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    match tokio::time::timeout(deadline - now, sync_socket.recv_from(&mut buf))
+                        .await
+                    {
+                        Ok(Ok((len, src_addr))) => {
+                            let t4 = mono_clock.local_now_us();
+                            if let Ok(pong) = bincode::deserialize::<SyncPong>(&buf[..len]) {
+                                if pong.protocol_version == PROTOCOL_VERSION
+                                    && pong.hub_id == locked_hub_id
+                                    && pong.client_send_time == t1_u64
+                                {
+                                    sync_stats
+                                        .buffer_us
+                                        .store(pong.playout_buffer_us, Ordering::Release);
+                                    sync_stats.trim_us.store(pong.trim_us, Ordering::Release);
+                                    {
+                                        let now_us = sync_sys_clock.now_us();
+                                        sync_hub_dir.lock().unwrap().ingest_pong(
+                                            &pong,
+                                            src_addr,
+                                            now_us,
+                                        );
+                                    }
+                                    if let Some(upd) =
+                                        clock_est.ingest_pong(t1, t4, &pong, false, &clock_state)
+                                    {
+                                        sync_stats
+                                            .rtt_ms_bits
+                                            .store((upd.latency_ms as f32).to_bits(), Ordering::Relaxed);
+                                        sync_stats
+                                            .alpha_bits
+                                            .store(upd.alpha.to_bits(), Ordering::Relaxed);
+                                        sync_stats
+                                            .theta_bits
+                                            .store(upd.theta.to_bits(), Ordering::Relaxed);
+                                        if clock_est.burst_remaining() > 0 {
+                                            clock_est.decrement_burst();
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+
+            let out_dev = sync_stats.output_device.lock().unwrap().clone();
+            let status_txt = sync_stats.status_text.lock().unwrap().clone();
+            let _ = sync_handle.emit(
+                "node-telemetry",
+                NodeTelemetryEvent {
+                    is_connected: sync_connected_flag.load(Ordering::Acquire),
+                    is_connecting: false,
+                    status: status_txt,
+                    hub_id: Some(sync_stats.hub_id),
+                    hub_name: sync_stats.hub_name.clone(),
+                    hub_role: sync_stats.hub_role.clone(),
+                    hub_ip: sync_stats.hub_ip.clone(),
+                    buffer_ms: sync_stats.buffer_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                    trim_us: sync_stats.trim_us.load(Ordering::Relaxed),
+                    fec_recovered: sync_stats.fec_recovered.load(Ordering::Relaxed),
+                    fec_unrecovered: sync_stats.fec_unrecovered.load(Ordering::Relaxed),
+                    underruns: sync_stats.underruns.load(Ordering::Relaxed),
+                    headroom_ms: sync_stats.headroom_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                    rtt_ms: f32::from_bits(sync_stats.rtt_ms_bits.load(Ordering::Relaxed)) as f64,
+                    alpha: f64::from_bits(sync_stats.alpha_bits.load(Ordering::Relaxed)),
+                    theta_us: f64::from_bits(sync_stats.theta_bits.load(Ordering::Relaxed)),
+                    rms: f32::from_bits(sync_stats.rms_bits.load(Ordering::Relaxed)),
+                    output_device: out_dev,
+                },
+            );
+        }
+    });
+
+    Ok(status_msg)
+}
+
+#[command]
+fn stop_node_receiver(app_handle: AppHandle, state: State<AppState>) -> String {
+    if let Some(tok) = state.node_session.lock().unwrap().take() {
+        tok.store(false, Ordering::Release);
+    }
+    state.node_is_connected.store(false, Ordering::Release);
+    state.node_is_connecting.store(false, Ordering::Release);
+    let msg = "Receiver Disconnected.".to_string();
+    let _ = app_handle.emit(
+        "node-state",
+        NodeStateEvent {
+            is_connected: false,
+            is_connecting: false,
+            status: msg.clone(),
+        },
+    );
+    msg
+}
+
 async fn emit_telemetry_snapshots(
     app_handle: AppHandle,
     hub_clock: MonoClock,
-    clients: Arc<Mutex<HashMap<u64, ConnectedClient>>>,
+    clients: Arc<Mutex<ConnectedClientTable>>,
     buffer_us: Arc<AtomicU32>,
     latest_rms_bits: Arc<AtomicU32>,
     compact_fec_active: Arc<AtomicBool>,
@@ -1269,6 +2166,7 @@ async fn emit_telemetry_snapshots(
     mirror_status: Arc<Mutex<String>>,
     port_8080_ok: Arc<AtomicBool>,
     port_8080_error: Arc<Mutex<Option<String>>>,
+    global_trim_us: Arc<AtomicI32>,
 ) {
     let mut ticker = tokio::time::interval(Duration::from_millis(125)); // 8 Hz
     let mut last_had_activity = true;
@@ -1287,17 +2185,14 @@ async fn emit_telemetry_snapshots(
         };
 
         let mut snapshot_clients = {
-            let mut map = clients.lock().unwrap();
-            map.retain(|_, c| now.saturating_sub(c.last_seen_us) < CLIENT_TIMEOUT_US);
-            map.iter()
-                .map(|(&id, c)| {
-                    let recent_drop = c.last_unrecovered_drop_us > 0
-                        && now.saturating_sub(c.last_unrecovered_drop_us) < 3_000_000;
-                    let recent_underrun = c.last_underrun_us > 0
-                        && now.saturating_sub(c.last_underrun_us) < 3_000_000;
-                    let late = is_live && (c.last_headroom_us < 5_000 || recent_drop || recent_underrun);
+            let mut table = clients.lock().unwrap();
+            table.prune_stale(now);
+            table
+                .iter()
+                .map(|c| {
+                    let late = is_live && table.is_client_late(c, now);
                     ClientTelemetryEvent {
-                        id,
+                        id: c.id,
                         ip: c.ip.to_string(),
                         last_seen: c.last_seen_us,
                         drops_recovered: c.drops_recovered,
@@ -1329,6 +2224,7 @@ async fn emit_telemetry_snapshots(
         let mirror = mirror_status.lock().unwrap().clone();
         let bind_ok = port_8080_ok.load(Ordering::Acquire);
         let bind_err = port_8080_error.lock().unwrap().clone();
+        let trim_us = global_trim_us.load(Ordering::Acquire);
 
         let _ = app_handle.emit(
             "clients-snapshot",
@@ -1343,6 +2239,7 @@ async fn emit_telemetry_snapshots(
                 mirror_status: mirror,
                 port_8080_ok: bind_ok,
                 port_8080_error: bind_err,
+                trim_us,
             },
         );
     }
@@ -1350,8 +2247,13 @@ async fn emit_telemetry_snapshots(
 
 async fn start_time_server(
     app_handle: AppHandle,
+    hub_id: u64,
+    hub_name: String,
+    stream_epoch: Arc<AtomicU64>,
+    global_trim_us: Arc<AtomicI32>,
+    is_broadcasting: Arc<AtomicBool>,
     hub_clock: MonoClock,
-    clients: Arc<Mutex<HashMap<u64, ConnectedClient>>>,
+    clients: Arc<Mutex<ConnectedClientTable>>,
     buffer_us: Arc<AtomicU32>,
     adaptive: Arc<Mutex<AdaptiveController>>,
     port_8080_ok: Arc<AtomicBool>,
@@ -1381,85 +2283,84 @@ async fn start_time_server(
 
     loop {
         if let Ok((len, client_addr)) = socket.recv_from(&mut buf).await {
+            if !is_broadcasting.load(Ordering::Acquire) {
+                continue;
+            }
             let t1 = hub_clock.now_us();
 
             let Ok(ping) = bincode::deserialize::<SyncPing>(&buf[..len]) else {
                 continue;
             };
+            if ping.protocol_version != PROTOCOL_VERSION {
+                continue;
+            }
+            if ping.target_hub_id != 0 && ping.target_hub_id != hub_id {
+                continue;
+            }
 
-            let client_id = if ping.client_id != 0 {
-                ping.client_id
+            let (current_buf_us, active_clients) = if ping.target_hub_id == 0 {
+                // Discovery scan: advertise this active Hub without registering the scanner
+                let mut table = clients.lock().unwrap();
+                table.prune_stale(t1);
+                let active = table.active_count().min(u16::MAX as usize) as u16;
+                (buffer_us.load(Ordering::Acquire), active)
             } else {
-                match client_addr.ip() {
-                    IpAddr::V4(v4) => u32::from(v4) as u64,
-                    IpAddr::V6(_) => 1,
+                let outcome = {
+                    let mut table = clients.lock().unwrap();
+                    table.prune_stale(t1);
+                    table.ingest_ping(&ping, client_addr, t1, 8081)
+                };
+                {
+                    let mut ctrl = adaptive.lock().unwrap();
+                    ctrl.on_client_feedback(
+                        t1,
+                        outcome.delta_underruns,
+                        outcome.delta_unrecovered,
+                        outcome.min_active_headroom_us,
+                    );
                 }
-            };
-
-            let client_ip = client_addr.ip();
-            let audio_target = SocketAddr::new(client_ip, 8081);
-
-            let (current_buf_us, delta_u, delta_unrec, min_active_headroom_us) = {
-                let mut map = clients.lock().unwrap();
-                map.retain(|_, c| t1.saturating_sub(c.last_seen_us) < CLIENT_TIMEOUT_US);
-                let entry = map.entry(client_id).or_insert_with(|| ConnectedClient {
-                    audio_target,
-                    ip: client_ip,
-                    last_seen_us: t1,
-                    underruns: ping.underruns,
-                    drops_recovered: ping.drops_recovered,
-                    drops_unrecovered: ping.drops_unrecovered,
-                    last_headroom_us: ping.queue_headroom_us,
-                    last_unrecovered_drop_us: 0,
-                    last_underrun_us: 0,
-                });
-                let delta_u = ping.underruns.saturating_sub(entry.underruns);
-                let delta_unrec = ping.drops_unrecovered.saturating_sub(entry.drops_unrecovered);
-                if delta_unrec > 0 {
-                    entry.last_unrecovered_drop_us = t1;
-                }
-                if delta_u > 0 {
-                    entry.last_underrun_us = t1;
-                }
-                entry.audio_target = audio_target;
-                entry.ip = client_ip;
-                entry.last_seen_us = t1;
-                entry.underruns = ping.underruns;
-                entry.drops_recovered = ping.drops_recovered;
-                entry.drops_unrecovered = ping.drops_unrecovered;
-                entry.last_headroom_us = ping.queue_headroom_us;
-
-                let min_headroom = map
-                    .values()
-                    .map(|c| c.last_headroom_us)
-                    .min()
-                    .unwrap_or(ping.queue_headroom_us);
-                let buf_snapshot = buffer_us.load(Ordering::Acquire);
-                (buf_snapshot, delta_u, delta_unrec, min_headroom)
+                (buffer_us.load(Ordering::Acquire), outcome.active_clients)
             };
 
             let t2 = hub_clock.now_us();
             let pong = SyncPong {
+                protocol_version: PROTOCOL_VERSION,
+                hub_id,
+                hub_name: hub_name.clone(),
+                hub_role: HubRole::DesktopHub,
+                stream_epoch: stream_epoch.load(Ordering::Acquire),
                 client_send_time: ping.client_send_time,
                 master_recv_time: t1,
                 master_send_time: t2,
                 playout_buffer_us: current_buf_us,
-                trim_us: 0,
+                trim_us: global_trim_us.load(Ordering::Acquire),
+                active_clients,
             };
             if let Ok(pong_bytes) = bincode::serialize(&pong) {
                 let _ = socket.send_to(&pong_bytes, client_addr).await;
-            }
-
-            {
-                let mut ctrl = adaptive.lock().unwrap();
-                ctrl.on_client_feedback(t1, delta_u, delta_unrec, min_active_headroom_us);
             }
         }
     }
 }
 
+fn generate_hub_id(clock: &MonoClock) -> u64 {
+    let mut seed = clock.wall_epoch_us()
+        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (clock as *const _ as u64);
+    seed ^= seed >> 30;
+    seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    seed ^= seed >> 27;
+    seed = seed.wrapping_mul(0x94D0_49BB_1331_11EB);
+    (seed ^ (seed >> 31)).max(1)
+}
+
 fn main() {
     let hub_clock = MonoClock::new();
+    let hub_id = generate_hub_id(&hub_clock);
+    let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "AudioSync Hub".to_string());
+    let hub_name = clamp_hub_name(&pc_name);
+    let stream_epoch = Arc::new(AtomicU64::new(0));
+    let global_trim_us = Arc::new(AtomicI32::new(0));
     let buffer_us = Arc::new(AtomicU32::new(100_000));
     let adaptive = Arc::new(Mutex::new(AdaptiveController::new(
         buffer_us.clone(),
@@ -1468,10 +2369,14 @@ fn main() {
 
     tauri::Builder::default()
         .manage(AppState {
+            hub_id,
+            hub_name: hub_name.clone(),
+            stream_epoch: stream_epoch.clone(),
+            global_trim_us: global_trim_us.clone(),
             is_broadcasting: Arc::new(AtomicBool::new(false)),
             current_session: Arc::new(Mutex::new(None)),
             clock: hub_clock,
-            clients: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(ConnectedClientTable::new())),
             target_buffer_us: buffer_us,
             adaptive,
             latest_rms_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
@@ -1480,6 +2385,10 @@ fn main() {
             mirror_status: Arc::new(Mutex::new("Idle".to_string())),
             port_8080_ok: Arc::new(AtomicBool::new(false)),
             port_8080_error: Arc::new(Mutex::new(None)),
+            hub_directory: Arc::new(Mutex::new(HubDirectory::default())),
+            node_is_connected: Arc::new(AtomicBool::new(false)),
+            node_is_connecting: Arc::new(AtomicBool::new(false)),
+            node_session: Arc::new(Mutex::new(None)),
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1495,6 +2404,10 @@ fn main() {
             let mirror = state.mirror_status.clone();
             let p8080_ok = state.port_8080_ok.clone();
             let p8080_err = state.port_8080_error.clone();
+            let trim = state.global_trim_us.clone();
+            let epoch = state.stream_epoch.clone();
+            let h_id = state.hub_id;
+            let h_name = state.hub_name.clone();
 
             std::thread::spawn(move || {
                 tokio::runtime::Runtime::new()
@@ -1507,14 +2420,20 @@ fn main() {
                             buf.clone(),
                             rms_bits,
                             compact_fec,
-                            is_live,
+                            is_live.clone(),
                             cap_dev,
                             mirror,
                             p8080_ok.clone(),
                             p8080_err.clone(),
+                            trim.clone(),
                         ));
                         start_time_server(
                             handle,
+                            h_id,
+                            h_name,
+                            epoch,
+                            trim,
+                            is_live,
                             clock,
                             clients,
                             buf,
@@ -1531,7 +2450,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             start_broadcast,
             stop_broadcast,
-            get_hub_preflight
+            get_hub_preflight,
+            set_global_trim,
+            scan_hubs,
+            start_node_receiver,
+            stop_node_receiver,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1575,7 +2498,6 @@ mod tests {
 
     #[test]
     fn surround_downmix_scales_5_1_and_7_1_safely_for_float32_and_int16() {
-        // 6-channel (5.1) full-scale Float32 frame should downmix without hard clipping
         let mut frame_51 = Vec::new();
         for ch in 0..6 {
             let s: f32 = if ch == 3 { 0.8 } else { 0.9 };
@@ -1587,7 +2509,6 @@ mod tests {
         assert!(out_51[0] > 0.5 && out_51[0] <= 1.0);
         assert!(out_51[1] > 0.5 && out_51[1] <= 1.0);
 
-        // 8-channel (7.1) Int16 frame should normalize and include rear/side channels
         let mut frame_71 = Vec::new();
         for ch in 0..8 {
             let s: i16 = if ch >= 6 { 16384 } else { 0 };
@@ -1610,5 +2531,25 @@ mod tests {
         write_normalized_sample(&mut buf32, WasapiSampleFormat::Float32, -0.75);
         let r32 = read_normalized_sample(&buf32, WasapiSampleFormat::Float32);
         assert!((r32 + 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ipv4_broadcast_supports_non_24_prefixes() {
+        assert_eq!(
+            compute_ipv4_broadcast(Ipv4Addr::new(192, 168, 43, 129), 24),
+            Ipv4Addr::new(192, 168, 43, 255)
+        );
+        assert_eq!(
+            compute_ipv4_broadcast(Ipv4Addr::new(172, 16, 5, 4), 16),
+            Ipv4Addr::new(172, 16, 255, 255)
+        );
+        assert_eq!(
+            compute_ipv4_broadcast(Ipv4Addr::new(10, 0, 1, 20), 22),
+            Ipv4Addr::new(10, 0, 3, 255)
+        );
+        assert_eq!(
+            compute_ipv4_broadcast(Ipv4Addr::new(192, 168, 1, 130), 25),
+            Ipv4Addr::new(192, 168, 1, 255)
+        );
     }
 }

@@ -1,19 +1,15 @@
 // src/bin/client.rs
+use sync_audio_engine::clock::now_micros;
 use sync_audio_engine::codec::decode_slice;
-use sync_audio_engine::protocol::{AudioPacket, DecodedAudioFrame, SyncPing, SyncPong};
+use sync_audio_engine::protocol::{
+    DecodedAudioFrame, SyncPing, SyncPong, WirePacket, PROTOCOL_VERSION,
+};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::UdpSocket as StdUdpSocket;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::net::UdpSocket;
-
-fn now_micros() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("Time went backwards")
-        .as_micros() as u64
-}
 
 /// Holds the active synchronization math
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +41,7 @@ fn start_audio_engine(clock_state: Arc<Mutex<ClockState>>, buffer: AudioBuffer) 
         let mut buf = vec![0u8; 65536];
         loop {
             if let Ok((len, _)) = socket.recv_from(&mut buf) {
-                if let Ok(packet) = bincode::deserialize::<AudioPacket>(&buf[..len]) {
+                if let Ok(WirePacket::Audio(packet)) = bincode::deserialize::<WirePacket>(&buf[..len]) {
                     if packet.sequence_number == 100 {
                         println!(">>> SUCCESS: AUDIO PACKETS ARE ARRIVING! <<<");
                     }
@@ -163,6 +159,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for _ in 0..50 {
         let t0 = now_micros();
         let ping = SyncPing {
+            protocol_version: PROTOCOL_VERSION,
+            target_hub_id: 0,
             client_send_time: t0,
             client_id: 1,
             underruns: 0,
@@ -240,6 +238,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // so the React Dashboard knows this node is still active.
     loop {
         let heartbeat = SyncPing {
+            protocol_version: PROTOCOL_VERSION,
+            target_hub_id: 0,
             client_send_time: now_micros(),
             client_id: 1,
             underruns: 0,

@@ -2,6 +2,8 @@ name: Build & Publish AudioSync Release
 
 on:
   push:
+    branches:
+      - "protocol-v2"
     tags:
       - "v*"
   workflow_dispatch:

@@ -1,16 +1,11 @@
 // src/bin/server.rs
+use sync_audio_engine::clock::now_micros;
 use sync_audio_engine::codec::encode_pcm16;
-use sync_audio_engine::protocol::{AudioEncoding, AudioPacket, SyncPing, SyncPong};
+use sync_audio_engine::protocol::{
+    AudioEncoding, AudioPacket, HubRole, SyncPing, SyncPong, WirePacket, PROTOCOL_VERSION,
+};
 use std::net::UdpSocket as StdUdpSocket;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
-
-fn now_micros() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("Time went backwards")
-        .as_micros() as u64
-}
 
 // Replace start_audio_broadcast in src/bin/server.rs
 fn start_audio_broadcast() {
@@ -47,7 +42,10 @@ fn start_audio_broadcast() {
                 total_frames += 1;
             }
 
-            let packet = AudioPacket {
+            let packet = WirePacket::Audio(AudioPacket {
+                protocol_version: PROTOCOL_VERSION,
+                hub_id: 1,
+                stream_epoch: 1,
                 sequence_number,
                 target_play_time: now_micros() + 250_000,
                 sample_rate,
@@ -56,7 +54,7 @@ fn start_audio_broadcast() {
                 primary_encoding: AudioEncoding::Pcm16,
                 primary_data: encode_pcm16(&chunk),
                 fec_slices: Vec::new(),
-            };
+            });
             sequence_number += 1;
             
             if let Ok(bytes) = bincode::serialize(&packet) {
@@ -92,11 +90,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Ok(ping) = bincode::deserialize::<SyncPing>(&buf[..len]) {
             let t2 = now_micros();
             let pong = SyncPong {
+                protocol_version: PROTOCOL_VERSION,
+                hub_id: 1,
+                hub_name: "CLI Harness Hub".to_string(),
+                hub_role: HubRole::DesktopHub,
+                stream_epoch: 1,
                 client_send_time: ping.client_send_time,
                 master_recv_time: t1,
                 master_send_time: t2,
                 playout_buffer_us: 250_000,
                 trim_us: 0,
+                active_clients: 1,
             };
 
             let pong_bytes = bincode::serialize(&pong)?;

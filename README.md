@@ -292,7 +292,8 @@ $$\text{Clock Offset} = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
    - When opening the file, if Windows SmartScreen says **"Windows protected your PC"**: click **`More info`** → **`Run anyway`**.
    *(Want to double-check the download first? See [Security & Verification](#-security--verification) below.)*
 3. Play any audio on your PC (Spotify, YouTube, VLC, or a browser tab).
-4. Open **AudioSync Hub**, and click **`Start Audio Broadcast`**. Wait for the status **`Broadcast Engine Initialized and Verified.`**.
+4. Open **AudioSync Hub** (`Broadcast (Hub)` mode), and click **`Start Audio Broadcast`**. Wait for the status **`Broadcast Engine Initialized and Verified.`**.
+   - *(Tip: On `protocol-v2`, **AudioSync Hub** also includes a **`Receive (Node)`** tab so any Windows PC can act as a synchronized speaker receiving from another PC or an Android phone, plus a **Global Sync Trim** slider (`-50..+50 ms`) in Hub mode.)*
 5. **Allow Windows Defender Firewall when prompted:** check **BOTH `Private` AND `Public` networks**, then click **Allow**.
    - *(Why both? Windows labels Mobile Hotspots as **Public** networks by default. If you already closed the popup, open **Windows Defender Firewall → Allow an app through firewall**, find AudioSync Hub, and enable both `Private` and `Public`, or allow inbound UDP ports `8080` and `8081`.)*
 
@@ -328,6 +329,22 @@ Want your PC's own speakers to play on the exact same beat alongside every phone
 3. Open **Windows Settings → System → Sound → Output**, and choose **`CABLE Input (VB-Audio Virtual Cable)`** as your default output device *(do not mute Windows volume)*.
 4. In AudioSync Hub, click **`START AUDIO BROADCAST`** *(restart broadcast if it was already running)*. AudioSync detects **`CABLE Input`** automatically and plays phase-locked audio out of both your physical PC speakers and every connected Android phone together.
    - **Pro Tip for Gamers & Voice Calls:** Leave **`CABLE Input`** as your default output so Spotify, YouTube, and browsers fill the room across PC speakers and phones. Then open **Windows Settings → System → Sound → Volume mixer** and route competitive games and voice apps (such as Discord) straight to your wired headset for `0 ms` instant sound.
+
+---
+
+### 🔁 Bidirectional Mode: Phone-as-Hub & PC-as-Node *(Protocol v2)*
+
+On the **`protocol-v2`** branch, AudioSync supports full two-way wireless audio between Android phones and Windows PCs:
+
+- **Phone → Phones / Windows PCs (`Share Audio (Hub)`):**
+  1. Open **AudioSync Node** on your source Android phone and switch to the **`Share Audio (Hub)`** tab.
+  2. Enter an optional **Hub Display Name** and choose **`Internal Audio`** *(Android 10+ media capture via `MediaProjection`)* or **`Microphone`** *(Android 7.0+, works with any app)*.
+  3. Tap **`START SHARE AUDIO`** and approve the Android capture prompt. Other Android phones (`Listen (Node)`) and Windows PCs (`Receive (Node)`) can then lock onto your phone and adjust fine alignment via **Global Sync Trim (`-50..+50 ms`)**.
+  4. *(Note: Apps that mark playback as DRM/capture-restricted — such as Spotify or Netflix — output silence under Android's `AudioPlaybackCapture`; AudioSync detects this after 3 seconds and shows a **`DRM / App Capture Block Detected`** banner suggesting an allowed player or **`Microphone`** mode.)*
+- **Windows PC as a Synchronized Speaker (`Receive (Node)`):**
+  - Switch **AudioSync Hub** to **`Receive (Node)`**, click **`Scan Hubs`** to pick a specific Hub (or leave Auto-Select), and connect using native Windows WASAPI low-latency playback.
+- **Multi-Hub Picker (`Available Hubs`):**
+  - When multiple PC or phone Hubs are active on the same LAN/Hotspot, tap **`Scan LAN`** in **`Listen (Node)`** to pick a specific Hub by name, role, and client count — or keep **`Auto-Select Nearest Hub`**.
 
 ---
 

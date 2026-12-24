@@ -19,9 +19,10 @@ import android.os.IBinder
 import android.util.Log
 
 /**
- * Keeps AudioSync networking and real-time audio playout exempt from Android Doze /
- * Cached-App Freezer throttling when the screen turns off or multiple nodes stream,
- * and handles Android AudioFocus + headphone-unplug (ACTION_AUDIO_BECOMING_NOISY).
+ * Keeps AudioSync networking and real-time audio playout/capture exempt from Android Doze /
+ * Cached-App Freezer throttling when the screen turns off, manages AudioFocus +
+ * ACTION_AUDIO_BECOMING_NOISY in NODE mode, and starts MediaProjection/Microphone capture
+ * only after foreground promotion succeeds.
  */
 class SyncForegroundService : Service() {
 
@@ -29,23 +30,52 @@ class SyncForegroundService : Service() {
         private const val TAG = "AudioSyncFGS"
         private const val CHANNEL_ID = "audiosync_playback"
         private const val NOTIF_ID = 1001
+        private const val EXTRA_MODE = "audiosync_mode"
+
+        const val MODE_NODE = "NODE"
+        const val MODE_HUB_PLAYBACK = "HUB_PLAYBACK"
+        const val MODE_HUB_MIC = "HUB_MIC"
+
+        @Volatile
+        private var pendingResultCode: Int = 0
+        @Volatile
+        private var pendingProjectionData: Intent? = null
 
         @JvmStatic
         fun start(context: Context) {
+            startMode(context, MODE_NODE)
+        }
+
+        @JvmStatic
+        fun startMode(context: Context, mode: String) {
             try {
-                val intent = Intent(context, SyncForegroundService::class.java)
+                val intent = Intent(context, SyncForegroundService::class.java).apply {
+                    putExtra(EXTRA_MODE, mode)
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to start SyncForegroundService", e)
+                Log.w(TAG, "Failed to start SyncForegroundService ($mode)", e)
             }
         }
 
         @JvmStatic
+        @Synchronized
+        fun startMediaProjectionCapture(context: Context, resultCode: Int, data: Intent) {
+            pendingResultCode = resultCode
+            pendingProjectionData = data
+            startMode(context, MODE_HUB_PLAYBACK)
+        }
+
+        @JvmStatic
+        @Synchronized
         fun stop(context: Context) {
+            pendingResultCode = 0
+            pendingProjectionData = null
+            AudioCaptureEngine.stop()
             try {
                 context.stopService(Intent(context, SyncForegroundService::class.java))
             } catch (e: Exception) {
@@ -95,8 +125,15 @@ class SyncForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val mode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_NODE
         ensureNotificationChannel()
-        ensureAudioFocus()
+
+        if (mode == MODE_NODE) {
+            AudioCaptureEngine.stop()
+            ensureAudioFocus()
+        } else {
+            abandonAudioFocus()
+        }
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -120,24 +157,65 @@ class SyncForegroundService : Service() {
             ?: applicationInfo.icon.takeIf { it != 0 }
             ?: android.R.drawable.ic_media_play
 
+        val (title, body) = when (mode) {
+            MODE_HUB_PLAYBACK -> "AudioSync Hub Broadcasting" to "Streaming device audio to synced speakers"
+            MODE_HUB_MIC -> "AudioSync Mic Broadcasting" to "Streaming microphone audio to synced speakers"
+            else -> "AudioSync Active" to "Synchronized wireless audio playback running"
+        }
+
         val notification = builder
             .setSmallIcon(iconRes)
-            .setContentTitle("AudioSync Active")
-            .setContentText("Synchronized wireless audio playback running")
+            .setContentTitle(title)
+            .setContentText(body)
             .setOngoing(true)
             .setContentIntent(pendingIntent)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        } else {
-            startForeground(NOTIF_ID, notification)
+        // Must enter foreground with MEDIA_PROJECTION / MICROPHONE type BEFORE creating MediaProjection or AudioRecord.
+        when {
+            mode == MODE_HUB_PLAYBACK && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            }
+            mode == MODE_HUB_MIC && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            }
+            else -> {
+                startForeground(NOTIF_ID, notification)
+            }
+        }
+
+        if (mode == MODE_HUB_PLAYBACK) {
+            val (rc, data) = synchronized(Companion) {
+                val c = pendingResultCode
+                val d = pendingProjectionData
+                pendingResultCode = 0
+                pendingProjectionData = null
+                c to d
+            }
+            if (data != null) {
+                val ok = AudioCaptureEngine.startPlaybackCapture(applicationContext, rc, data)
+                if (!ok) {
+                    stopSelf()
+                }
+            } else {
+                Log.w(TAG, "HUB_PLAYBACK started without MediaProjection data")
+                stopSelf()
+            }
+        } else if (mode == MODE_HUB_MIC) {
+            val ok = AudioCaptureEngine.startMicCapture(applicationContext)
+            if (!ok) {
+                stopSelf()
+            }
         }
 
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        AudioCaptureEngine.stop()
         abandonAudioFocus()
         if (noisyReceiverRegistered) {
             try {

@@ -1,20 +1,34 @@
+pub mod broadcaster;
 pub mod clock;
 pub mod codec;
 pub mod fec;
 pub mod net;
 pub mod playout;
 pub mod protocol;
+pub mod receiver;
 
 #[cfg(test)]
 mod tests {
+    use crate::broadcaster::{
+        build_goodbye_packet, AdaptiveController, ConnectedClientTable, PacketEncoderSession,
+    };
     use crate::clock::{now_micros, ClockState, MonoClock};
     use crate::codec::{
         decode_adpcm4_stereo, decode_pcm16, decode_slice, encode_adpcm4_stereo, encode_pcm16,
     };
     use crate::fec::FecReceiver;
     use crate::playout::PlayoutEngine;
-    use crate::protocol::{AudioEncoding, AudioPacket, DecodedAudioFrame, FecSlice};
+    use crate::protocol::{
+        clamp_hub_name, AudioEncoding, AudioPacket, DecodedAudioFrame, FecSlice, HubRole,
+        SyncPing, SyncPong, WirePacket, PROTOCOL_VERSION,
+    };
+    use crate::receiver::{
+        speaker_time_for_trim, HubDirectory, NodeClockEstimator, PacketAccept, StreamGuard,
+    };
     use crossbeam_channel::bounded;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
 
     fn sine_stereo(frames: usize, start_frame: usize, freq: f64, rate: u32) -> Vec<f32> {
         let mut v = Vec::with_capacity(frames * 2);
@@ -40,6 +54,9 @@ mod tests {
 
         // HiFi packet (PCM16 primary + ADPCM seq-1 recovery) fits well under 1280B mobile/tunnel MTU
         let hifi_pkt = AudioPacket {
+            protocol_version: PROTOCOL_VERSION,
+            hub_id: 1,
+            stream_epoch: 1,
             sequence_number: 2,
             target_play_time: 1_000_000,
             sample_rate: 48_000,
@@ -64,6 +81,9 @@ mod tests {
 
         // Compact 3x-FEC packet ([N, N-1, N-2] ADPCM4 for 2.4GHz multi-device hotspots) fits < 600B
         let compact_pkt = AudioPacket {
+            protocol_version: PROTOCOL_VERSION,
+            hub_id: 1,
+            stream_epoch: 1,
             sequence_number: 2,
             target_play_time: 1_000_000,
             sample_rate: 48_000,
@@ -146,6 +166,9 @@ mod tests {
                 });
             }
             AudioPacket {
+                protocol_version: PROTOCOL_VERSION,
+                hub_id: 1,
+                stream_epoch: 1,
                 sequence_number: seq,
                 target_play_time: 1_000_000 + seq * dur_us as u64,
                 sample_rate: rate,
@@ -294,6 +317,9 @@ mod tests {
                 .collect();
 
             let pkt = AudioPacket {
+                protocol_version: PROTOCOL_VERSION,
+                hub_id: 1,
+                stream_epoch: 1,
                 sequence_number: seq,
                 target_play_time: play_t,
                 sample_rate: rate,
@@ -350,6 +376,9 @@ mod tests {
         // Simulate prior session reaching seq 50_000
         fec.ingest(
             &AudioPacket {
+                protocol_version: PROTOCOL_VERSION,
+                hub_id: 1,
+                stream_epoch: 1,
                 sequence_number: 50_000,
                 target_play_time: 5_000_000,
                 sample_rate: 48_000,
@@ -366,6 +395,9 @@ mod tests {
         // Hub restarts broadcast from seq 0; packet 1 drops, packet 2 arrives carrying seq-1 FEC
         fec.ingest(
             &AudioPacket {
+                protocol_version: PROTOCOL_VERSION,
+                hub_id: 1,
+                stream_epoch: 1,
                 sequence_number: 0,
                 target_play_time: 100_000,
                 sample_rate: 48_000,
@@ -381,6 +413,9 @@ mod tests {
 
         fec.ingest(
             &AudioPacket {
+                protocol_version: PROTOCOL_VERSION,
+                hub_id: 1,
+                stream_epoch: 1,
                 sequence_number: 2,
                 target_play_time: 106_666,
                 sample_rate: 48_000,
@@ -443,6 +478,9 @@ mod tests {
         for seq in 0u64..=24u64 {
             fec.ingest(
                 &AudioPacket {
+                    protocol_version: PROTOCOL_VERSION,
+                    hub_id: 1,
+                    stream_epoch: 1,
                     sequence_number: seq,
                     target_play_time: 5_000_000 + seq * 3_333,
                     sample_rate: 48_000,
@@ -460,6 +498,9 @@ mod tests {
         // Hub restarts from seq 0: packet 0 must NOT be dropped as duplicate
         fec.ingest(
             &AudioPacket {
+                protocol_version: PROTOCOL_VERSION,
+                hub_id: 1,
+                stream_epoch: 1,
                 sequence_number: 0,
                 target_play_time: 100_000,
                 sample_rate: 48_000,
@@ -477,6 +518,9 @@ mod tests {
         // Drop seq 1, receive seq 2 with seq-1 FEC
         fec.ingest(
             &AudioPacket {
+                protocol_version: PROTOCOL_VERSION,
+                hub_id: 1,
+                stream_epoch: 1,
                 sequence_number: 2,
                 target_play_time: 106_666,
                 sample_rate: 48_000,
@@ -503,6 +547,9 @@ mod tests {
         for seq in 0u64..=30u64 {
             fec2.ingest(
                 &AudioPacket {
+                    protocol_version: PROTOCOL_VERSION,
+                    hub_id: 1,
+                    stream_epoch: 1,
                     sequence_number: seq,
                     target_play_time: 5_000_000 + seq * 3_333,
                     sample_rate: 48_000,
@@ -517,6 +564,9 @@ mod tests {
         }
         fec2.ingest(
             &AudioPacket {
+                protocol_version: PROTOCOL_VERSION,
+                hub_id: 1,
+                stream_epoch: 1,
                 sequence_number: 1,
                 target_play_time: 103_333,
                 sample_rate: 48_000,
@@ -636,5 +686,319 @@ mod tests {
         assert!(engine.started, "Expected clean re-lock after overflow fade");
         assert!(max_jump < 0.18, "Hard sample jump on overflow: max_jump={max_jump}");
         assert!(now_micros() > 0);
+    }
+
+    #[test]
+    fn stream_epoch_swap_resets_fec_and_rejects_stale_epoch() {
+        let hub_id = 42u64;
+        let mut guard = StreamGuard::new(hub_id);
+        let mut fec = FecReceiver::new();
+        let mut out = Vec::new();
+        let s0 = sine_stereo(160, 0, 440.0, 48_000);
+        let s1 = sine_stereo(160, 160, 440.0, 48_000);
+
+        let make_pkt = |epoch: u64, seq: u64, with_fec1: bool| AudioPacket {
+            protocol_version: PROTOCOL_VERSION,
+            hub_id,
+            stream_epoch: epoch,
+            sequence_number: seq,
+            target_play_time: 1_000_000 + epoch * 100_000 + seq * 3_333,
+            sample_rate: 48_000,
+            channels: 2,
+            primary_frames: 160,
+            primary_encoding: AudioEncoding::Adpcm4,
+            primary_data: encode_adpcm4_stereo(&s0),
+            fec_slices: if with_fec1 && seq >= 1 {
+                vec![FecSlice {
+                    seq_offset: 1,
+                    target_offset_us: 3_333,
+                    frames: 160,
+                    encoding: AudioEncoding::Adpcm4,
+                    data: encode_adpcm4_stereo(&s1),
+                }]
+            } else {
+                vec![]
+            },
+        };
+
+        for seq in 0..=2u64 {
+            let pkt = make_pkt(1, seq, false);
+            assert_eq!(guard.validate_audio(&pkt, &mut fec), PacketAccept::Accepted);
+            fec.ingest(&pkt, &mut out);
+            assert_eq!(out.len(), 1);
+        }
+
+        // Advance to epoch 2 starting again at seq 0: FEC must reset cleanly even though seq <= 2
+        let epoch2_seq0 = make_pkt(2, 0, false);
+        assert_eq!(
+            guard.validate_audio(&epoch2_seq0, &mut fec),
+            PacketAccept::EpochAdvanced {
+                prev_epoch: 1,
+                new_epoch: 2
+            }
+        );
+        fec.ingest(&epoch2_seq0, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].sequence_number, 0);
+
+        // Drop epoch 2 seq 1, recover via seq 2
+        let epoch2_seq2 = make_pkt(2, 2, true);
+        assert_eq!(guard.validate_audio(&epoch2_seq2, &mut fec), PacketAccept::Accepted);
+        fec.ingest(&epoch2_seq2, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(fec.drops_recovered, 1);
+
+        // Delayed packet from stale epoch 1 must be rejected
+        let stale_pkt = make_pkt(1, 3, false);
+        assert_eq!(
+            guard.validate_audio(&stale_pkt, &mut fec),
+            PacketAccept::RejectedStaleEpoch
+        );
+
+        // NodeClockEstimator immediately re-centers on epoch advance and rejects stale-epoch pongs
+        let clock_state = ClockState::new(0.0, 1.0, 10_000.0);
+        let init_samples = vec![(1_000.0, 100.0, 10_000.0); 4];
+        let mut est = NodeClockEstimator::from_initial_samples(0.0, &init_samples, 10_000.0, hub_id, 1);
+
+        let stale_pong = SyncPong {
+            protocol_version: PROTOCOL_VERSION,
+            hub_id,
+            hub_name: "Hub".to_string(),
+            hub_role: HubRole::DesktopHub,
+            stream_epoch: 0,
+            client_send_time: 200,
+            master_recv_time: 50_000,
+            master_send_time: 50_100,
+            playout_buffer_us: 100_000,
+            trim_us: 0,
+            active_clients: 1,
+        };
+        assert!(est.ingest_pong(200.0, 1_200.0, &stale_pong, false, &clock_state).is_none());
+
+        let new_epoch_pong = SyncPong {
+            stream_epoch: 2,
+            client_send_time: 300,
+            master_recv_time: 200_800,
+            master_send_time: 200_900,
+            ..stale_pong
+        };
+        let upd = est
+            .ingest_pong(300.0, 1_400.0, &new_epoch_pong, false, &clock_state)
+            .expect("Expected epoch reset update");
+        assert!(upd.epoch_reset);
+        assert!((upd.theta - 200_000.0).abs() < 200.0);
+    }
+
+    #[test]
+    fn hub_id_isolation_and_wire_goodbye_eviction() {
+        let mut guard = StreamGuard::new(100);
+        let mut fec = FecReceiver::new();
+        let s0 = sine_stereo(160, 0, 440.0, 48_000);
+        let mut pkt = AudioPacket {
+            protocol_version: PROTOCOL_VERSION,
+            hub_id: 200,
+            stream_epoch: 1,
+            sequence_number: 0,
+            target_play_time: 1_000_000,
+            sample_rate: 48_000,
+            channels: 2,
+            primary_frames: 160,
+            primary_encoding: AudioEncoding::Adpcm4,
+            primary_data: encode_adpcm4_stereo(&s0),
+            fec_slices: vec![],
+        };
+        assert_eq!(guard.validate_audio(&pkt, &mut fec), PacketAccept::RejectedHub);
+        pkt.hub_id = 100;
+        pkt.protocol_version = PROTOCOL_VERSION + 1;
+        assert_eq!(
+            guard.validate_audio(&pkt, &mut fec),
+            PacketAccept::RejectedVersion
+        );
+
+        let mut dir = HubDirectory::new(5_000_000);
+        let addr_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 8080);
+        let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 8080);
+
+        let long_name = "Pixel 9 Pro XL Studio Broadcast Hub Extra Long Name";
+        assert!(clamp_hub_name(long_name).len() <= 32);
+
+        let pong_a = SyncPong {
+            protocol_version: PROTOCOL_VERSION,
+            hub_id: 10,
+            hub_name: long_name.to_string(),
+            hub_role: HubRole::MobilePlaybackHub,
+            stream_epoch: 3,
+            client_send_time: 1,
+            master_recv_time: 100,
+            master_send_time: 120,
+            playout_buffer_us: 100_000,
+            trim_us: 0,
+            active_clients: 2,
+        };
+        let pong_b = SyncPong {
+            hub_id: 20,
+            hub_name: "Desktop Hub".to_string(),
+            hub_role: HubRole::DesktopHub,
+            stream_epoch: 1,
+            ..pong_a.clone()
+        };
+        assert!(dir.ingest_pong(&pong_a, addr_a, 1_000_000));
+        assert!(dir.ingest_pong(&pong_b, addr_b, 2_000_000));
+        assert_eq!(dir.list().len(), 2);
+
+        let goodbye = build_goodbye_packet(10, 3);
+        let bytes = bincode::serialize(&goodbye).unwrap();
+        match bincode::deserialize::<WirePacket>(&bytes).unwrap() {
+            WirePacket::Goodbye {
+                protocol_version,
+                hub_id,
+                stream_epoch,
+            } => {
+                assert!(dir.on_goodbye(protocol_version, hub_id, stream_epoch));
+            }
+            WirePacket::Audio(_) => panic!("Expected Goodbye"),
+        }
+        assert_eq!(dir.list().len(), 1);
+        assert_eq!(dir.list()[0].hub_id, 20);
+
+        dir.prune_expired(7_000_000);
+        assert!(dir.list().is_empty());
+    }
+
+    #[test]
+    fn trim_us_canonical_timing_shifts_node_playout_later() {
+        assert!((speaker_time_for_trim(1_000_000.0, 20_000.0, 15_000) - 1_005_000.0).abs() < 1e-6);
+        assert!((speaker_time_for_trim(1_000_000.0, 20_000.0, -10_000) - 1_030_000.0).abs() < 1e-6);
+
+        let (tx_a, rx_a) = bounded::<DecodedAudioFrame>(16);
+        let (tx_b, rx_b) = bounded::<DecodedAudioFrame>(16);
+        let mut eng_zero_trim = PlayoutEngine::new(rx_a, 48_000);
+        let mut eng_pos_trim = PlayoutEngine::new(rx_b, 48_000);
+
+        let frame = DecodedAudioFrame {
+            sequence_number: 0,
+            target_play_time: 1_020_000,
+            sample_rate: 48_000,
+            channels: 2,
+            samples: sine_stereo(240, 0, 440.0, 48_000),
+        };
+        tx_a.send(frame.clone()).unwrap();
+        tx_b.send(frame).unwrap();
+
+        let master_now = 1_000_000.0;
+        let hw_lat = 20_000.0;
+        eng_zero_trim.render(192, true, speaker_time_for_trim(master_now, hw_lat, 0), |_, _, _| {});
+        eng_pos_trim.render(
+            192,
+            true,
+            speaker_time_for_trim(master_now, hw_lat, 15_000),
+            |_, _, _| {},
+        );
+        assert!(eng_zero_trim.started);
+        assert!(!eng_pos_trim.started, "Positive trim_us must delay node start");
+
+        eng_pos_trim.render(
+            192,
+            true,
+            speaker_time_for_trim(master_now + 16_000.0, hw_lat, 15_000),
+            |_, _, _| {},
+        );
+        assert!(eng_pos_trim.started);
+    }
+
+    #[test]
+    fn mobile_as_hub_compact_fec_feeds_heterogeneous_nodes() {
+        let mut session = PacketEncoderSession::new(0xDEAD_BEEF, 1, true);
+        assert_eq!(
+            session.framing_for(1, false),
+            (PacketEncoderSession::FRAMES_COMPACT_FEC, true)
+        );
+        assert_eq!(
+            session.framing_for(8, false),
+            (PacketEncoderSession::FRAMES_SWARM_COMPACT, true)
+        );
+
+        let mut table = ConnectedClientTable::new();
+        let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 43, 15)), 50000);
+        let ping = SyncPing {
+            protocol_version: PROTOCOL_VERSION,
+            target_hub_id: 0xDEAD_BEEF,
+            client_send_time: 100,
+            client_id: 7,
+            underruns: 0,
+            drops_recovered: 0,
+            drops_unrecovered: 0,
+            queue_headroom_us: 80_000,
+        };
+        let outcome = table.ingest_ping(&ping, client_addr, 1_000_000, 8081);
+        assert_eq!(outcome.active_clients, 1);
+
+        let buf_atomic = Arc::new(AtomicU32::new(100_000));
+        let mut adaptive = AdaptiveController::new(buf_atomic.clone(), 1_000_000);
+        adaptive.on_client_feedback(1_000_000, 0, 1, outcome.min_active_headroom_us);
+        assert_eq!(buf_atomic.load(Ordering::Acquire), 100_000); // cooldown < 1.5s
+        adaptive.on_client_feedback(3_000_000, 0, 1, outcome.min_active_headroom_us);
+        assert_eq!(buf_atomic.load(Ordering::Acquire), 125_000);
+
+        let (frames_per_pkt, use_compact) = session.framing_for(8, false);
+        assert_eq!(frames_per_pkt, 360);
+        assert!(use_compact);
+
+        let (tx48, rx48) = bounded::<DecodedAudioFrame>(128);
+        let (tx44, rx44) = bounded::<DecodedAudioFrame>(128);
+        let mut guard48 = StreamGuard::new(0xDEAD_BEEF);
+        let mut guard44 = StreamGuard::new(0xDEAD_BEEF);
+        let mut fec48 = FecReceiver::new();
+        let mut fec44 = FecReceiver::new();
+        let mut batch = Vec::new();
+
+        let base_play = 1_100_000u64;
+        for idx in 0..70u64 {
+            let stereo = sine_stereo(frames_per_pkt, idx as usize * frames_per_pkt, 440.0, 48_000);
+            let play_us = base_play + ((idx * frames_per_pkt as u64) * 1_000_000) / 48_000;
+            let wire = session.encode_chunk(&stereo, 48_000, play_us, use_compact);
+            let bytes = bincode::serialize(&wire).unwrap();
+            assert!(bytes.len() <= 1280, "Mobile Hub packet exceeded MTU: {}", bytes.len());
+
+            if idx % 10 == 5 {
+                continue;
+            }
+            if let WirePacket::Audio(pkt) = bincode::deserialize::<WirePacket>(&bytes).unwrap() {
+                assert_eq!(guard48.validate_audio(&pkt, &mut fec48), PacketAccept::Accepted);
+                assert_eq!(guard44.validate_audio(&pkt, &mut fec44), PacketAccept::Accepted);
+                fec48.ingest(&pkt, &mut batch);
+                for f in batch.drain(..) {
+                    tx48.send(f).unwrap();
+                }
+                fec44.ingest(&pkt, &mut batch);
+                for f in batch.drain(..) {
+                    tx44.send(f).unwrap();
+                }
+            }
+        }
+        assert_eq!(fec48.drops_recovered, 7);
+        assert_eq!(fec48.drops_unrecovered, 0);
+
+        let mut eng48 = PlayoutEngine::new(rx48, 48_000);
+        let mut eng44 = PlayoutEngine::new(rx44, 44_100);
+        let mut rms48 = 0.0f64;
+        let mut rms44 = 0.0f64;
+        let mut master_48 = base_play as f64 - 20_000.0;
+        let mut master_44 = base_play as f64 - 35_000.0;
+        let step_44_us = (256.0 / 44_100.0) * 1_000_000.0;
+        for _ in 0..50 {
+            eng48.render(192, true, speaker_time_for_trim(master_48, 20_000.0, 0), |_, l, _| {
+                rms48 += (l as f64) * (l as f64);
+            });
+            eng44.render(256, true, speaker_time_for_trim(master_44, 35_000.0, 0), |_, l, _| {
+                rms44 += (l as f64) * (l as f64);
+            });
+            master_48 += 4_000.0;
+            master_44 += step_44_us;
+        }
+        assert!(eng48.started && eng44.started);
+        assert!(rms48 > 1.0 && rms44 > 1.0);
+        assert_eq!(eng48.underruns, 0);
+        assert_eq!(eng44.underruns, 0);
     }
 }

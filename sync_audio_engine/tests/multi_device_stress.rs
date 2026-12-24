@@ -1,18 +1,18 @@
 use crossbeam_channel::bounded;
-use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sync_audio_engine::broadcaster::{AdaptiveController, ConnectedClientTable, PacketEncoderSession};
 use sync_audio_engine::clock::{ClockState, MonoClock};
-use sync_audio_engine::codec::{encode_adpcm4_stereo, encode_pcm16};
 use sync_audio_engine::fec::FecReceiver;
 use sync_audio_engine::net::{bind_reuse_udp_socket, tune_std_udp_socket, DSCP_EF_TOS};
 use sync_audio_engine::playout::PlayoutEngine;
 use sync_audio_engine::protocol::{
-    AudioEncoding, AudioPacket, DecodedAudioFrame, FecSlice, SyncPing, SyncPong,
+    DecodedAudioFrame, HubRole, SyncPing, SyncPong, WirePacket, PROTOCOL_VERSION,
 };
+use sync_audio_engine::receiver::{speaker_time_for_trim, PacketAccept, StreamGuard};
 
 #[derive(Clone, Copy)]
 struct VirtualNodeConfig {
@@ -48,24 +48,20 @@ fn deterministic_hash(a: u64, b: u64) -> u64 {
 fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
     const NUM_DEVICES: usize = 16;
 
+    const HUB_ID: u64 = 0xA1B2_C3D4_E5F6_0708;
     let stop = Arc::new(AtomicBool::new(false));
     let hub_clock = MonoClock::new();
     let target_buf_us = Arc::new(AtomicU32::new(100_000));
+    let adaptive = Arc::new(Mutex::new(AdaptiveController::new(
+        target_buf_us.clone(),
+        hub_clock.now_us(),
+    )));
+    let clients = Arc::new(Mutex::new(ConnectedClientTable::new()));
 
     let hub_time_sock = UdpSocket::bind("127.0.0.1:0").expect("bind hub :8080 sim");
     let hub_time_addr = hub_time_sock.local_addr().unwrap();
     let _ = hub_time_sock.set_read_timeout(Some(Duration::from_millis(20)));
     tune_std_udp_socket(&hub_time_sock, Some(524_288), Some(524_288), Some(DSCP_EF_TOS));
-
-    #[derive(Clone)]
-    struct HubClient {
-        audio_addr: SocketAddr,
-        last_seen_us: u64,
-        drops_unrecovered: u32,
-        underruns: u32,
-    }
-
-    let clients: Arc<Mutex<HashMap<u64, HubClient>>> = Arc::new(Mutex::new(HashMap::new()));
 
     // Pre-bind 16 independent audio receive sockets so each simulated node has its own port on localhost
     let mut node_audio_sockets = Vec::with_capacity(NUM_DEVICES);
@@ -78,9 +74,10 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
         node_audio_sockets.push(s);
     }
 
-    // Hub time server thread (responds to SyncPing and tracks 20s stale eviction)
+    // Hub time server thread (responds to Protocol v2 SyncPing via ConnectedClientTable + AdaptiveController)
     let stop_time = stop.clone();
     let clients_time = clients.clone();
+    let adaptive_time = adaptive.clone();
     let buf_time = target_buf_us.clone();
     let addr_book = Arc::new(node_audio_addrs.clone());
     let addr_book_time = addr_book.clone();
@@ -90,37 +87,40 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
             if let Ok((len, src)) = hub_time_sock.recv_from(&mut buf) {
                 let t1 = hub_clock.now_us();
                 if let Ok(ping) = bincode::deserialize::<SyncPing>(&buf[..len]) {
+                    if ping.protocol_version != PROTOCOL_VERSION
+                        || (ping.target_hub_id != 0 && ping.target_hub_id != HUB_ID)
+                    {
+                        continue;
+                    }
                     let idx = (ping.client_id as usize).min(NUM_DEVICES - 1);
                     let audio_addr = addr_book_time[idx];
-                    let (cur_buf, du, dunrec) = {
-                        let mut map = clients_time.lock().unwrap();
-                        let entry = map.entry(ping.client_id).or_insert(HubClient {
-                            audio_addr,
-                            last_seen_us: t1,
-                            drops_unrecovered: ping.drops_unrecovered,
-                            underruns: ping.underruns,
-                        });
-                        let du = ping.underruns.saturating_sub(entry.underruns);
-                        let dunrec = ping
-                            .drops_unrecovered
-                            .saturating_sub(entry.drops_unrecovered);
-                        entry.audio_addr = audio_addr;
-                        entry.last_seen_us = t1;
-                        entry.underruns = ping.underruns;
-                        entry.drops_unrecovered = ping.drops_unrecovered;
-                        (buf_time.load(Ordering::Acquire), du, dunrec)
+                    let synthetic_src = SocketAddr::new(src.ip(), audio_addr.port());
+                    let outcome = {
+                        let mut table = clients_time.lock().unwrap();
+                        table.ingest_ping(&ping, synthetic_src, t1, audio_addr.port())
                     };
-                    if du > 0 || dunrec > 1 {
-                        let prev = buf_time.load(Ordering::Acquire);
-                        buf_time.store((prev + 15_000).min(250_000), Ordering::Release);
+                    if outcome.delta_underruns > 0 || outcome.delta_unrecovered > 0 {
+                        adaptive_time.lock().unwrap().on_client_feedback(
+                            t1,
+                            outcome.delta_underruns,
+                            outcome.delta_unrecovered,
+                            outcome.min_active_headroom_us,
+                        );
                     }
+                    let cur_buf = buf_time.load(Ordering::Acquire);
                     let t2 = hub_clock.now_us();
                     let pong = SyncPong {
+                        protocol_version: PROTOCOL_VERSION,
+                        hub_id: HUB_ID,
+                        hub_name: "Stress Hub".to_string(),
+                        hub_role: HubRole::DesktopHub,
+                        stream_epoch: 1,
                         client_send_time: ping.client_send_time,
                         master_recv_time: t1,
                         master_send_time: t2,
                         playout_buffer_us: cur_buf,
                         trim_us: 0,
+                        active_clients: outcome.active_clients,
                     };
                     if let Ok(bytes) = bincode::serialize(&pong) {
                         let _ = hub_time_sock.send_to(&bytes, src);
@@ -130,7 +130,7 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
         }
     });
 
-    // Hub audio broadcaster thread (exercises 160->240->320->360 scaling, MTU < 1280B, round-robin fairness, and seq reset)
+    // Hub audio broadcaster thread (exercises 160->240->320->360 scaling, MTU < 1280B, round-robin fairness, and epoch advance)
     let stop_bcast = stop.clone();
     let clients_bcast = clients.clone();
     let buf_bcast = target_buf_us.clone();
@@ -141,28 +141,19 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
         let tx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind hub tx sock");
         tune_std_udp_socket(&tx_sock, None, Some(1_048_576), Some(DSCP_EF_TOS));
 
-        struct Hist {
-            seq: u64,
-            target_play_time: u64,
-            frames: u16,
-            adpcm4: Vec<u8>,
-        }
-
         let start = Instant::now();
         let start_us = hub_clock.now_us() as f64;
         let mut cursor_frames: u64 = 0;
-        let mut seq: u64 = 0;
-        let mut did_seq_reset = false;
-        let mut fec_ring: VecDeque<Hist> = VecDeque::with_capacity(4);
+        let mut encoder = PacketEncoderSession::new(HUB_ID, 1, false);
+        let mut did_epoch_advance = false;
         let mut snapshot: Vec<SocketAddr> = Vec::with_capacity(NUM_DEVICES);
 
         while !stop_bcast.load(Ordering::Acquire) {
             let elapsed_ms = start.elapsed().as_millis() as u64;
-            if elapsed_ms > 5_200 && !did_seq_reset {
-                // Simulate mid-session broadcast restart resetting seq -> 0
-                seq = 0;
-                fec_ring.clear();
-                did_seq_reset = true;
+            if elapsed_ms > 5_200 && !did_epoch_advance {
+                // Simulate mid-session broadcast restart advancing stream_epoch (1 -> 2) & resetting seq -> 0
+                encoder.reset_epoch(2);
+                did_epoch_advance = true;
             }
 
             let target_now = start.elapsed().as_secs_f64();
@@ -174,24 +165,10 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
 
             let (n_clients, drops_seen) = {
                 let now = hub_clock.now_us();
-                let mut map = clients_bcast.lock().unwrap();
-                map.retain(|_, c| now.saturating_sub(c.last_seen_us) < 20_000_000);
-                snapshot.clear();
-                snapshot.extend(map.values().map(|c| c.audio_addr));
-                let drops = map.values().any(|c| c.drops_unrecovered > 2);
-                (snapshot.len(), drops)
+                clients_bcast.lock().unwrap().prune_and_snapshot(now, &mut snapshot)
             };
 
-            let use_compact = n_clients >= 3 || drops_seen;
-            let frames_per_pkt: usize = if n_clients >= 8 {
-                360
-            } else if use_compact {
-                320
-            } else if n_clients >= 2 {
-                240
-            } else {
-                160
-            };
+            let (frames_per_pkt, use_compact) = encoder.framing_for(n_clients, drops_seen);
 
             let mut stereo = Vec::with_capacity(frames_per_pkt * 2);
             for i in 0..frames_per_pkt {
@@ -203,38 +180,11 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
 
             let chunk_start_us = start_us + (cursor_frames as f64 / 48_000.0) * 1_000_000.0;
             let play_us = (chunk_start_us + buf_bcast.load(Ordering::Acquire) as f64).round() as u64;
-            let adpcm_cur = encode_adpcm4_stereo(&stereo);
+            let seq = encoder.sequence_number();
+            let wire = encoder.encode_chunk(&stereo, 48_000, play_us, use_compact);
 
             if !snapshot.is_empty() {
-                let (enc, pdata, fec_depth) = if use_compact {
-                    (AudioEncoding::Adpcm4, adpcm_cur.clone(), 2usize)
-                } else {
-                    (AudioEncoding::Pcm16, encode_pcm16(&stereo), 1usize)
-                };
-                let mut fec_slices = Vec::with_capacity(fec_depth);
-                for back in fec_ring.iter().rev().take(fec_depth) {
-                    let sd = seq.saturating_sub(back.seq);
-                    if (1..=3).contains(&sd) {
-                        fec_slices.push(FecSlice {
-                            seq_offset: sd as u8,
-                            target_offset_us: play_us.saturating_sub(back.target_play_time) as u32,
-                            frames: back.frames,
-                            encoding: AudioEncoding::Adpcm4,
-                            data: back.adpcm4.clone(),
-                        });
-                    }
-                }
-                let pkt = AudioPacket {
-                    sequence_number: seq,
-                    target_play_time: play_us,
-                    sample_rate: 48_000,
-                    channels: 2,
-                    primary_frames: frames_per_pkt as u16,
-                    primary_encoding: enc,
-                    primary_data: pdata,
-                    fec_slices,
-                };
-                let bytes = bincode::serialize(&pkt).unwrap();
+                let bytes = bincode::serialize(&wire).unwrap();
                 max_mtu_ref.fetch_max(bytes.len() as u32, Ordering::Relaxed);
                 assert!(
                     bytes.len() <= 1280,
@@ -251,16 +201,6 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
                 }
             }
 
-            if fec_ring.len() >= 3 {
-                fec_ring.pop_front();
-            }
-            fec_ring.push_back(Hist {
-                seq,
-                target_play_time: play_us,
-                frames: frames_per_pkt as u16,
-                adpcm4: adpcm_cur,
-            });
-            seq += 1;
             cursor_frames += frames_per_pkt as u64;
         }
     });
@@ -309,6 +249,8 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
             for _ in 0..20 {
                 let t1 = local_now(Instant::now());
                 let p = SyncPing {
+                    protocol_version: PROTOCOL_VERSION,
+                    target_hub_id: HUB_ID,
                     client_send_time: t1.round().max(0.0) as u64,
                     client_id: cfg.id,
                     underruns: 0,
@@ -349,6 +291,7 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
             let drops_unrec_rx = drops_unrec_shared.clone();
             let rx_thread = std::thread::spawn(move || {
                 let mut fec = FecReceiver::new();
+                let mut guard = StreamGuard::new(HUB_ID);
                 let mut batch = Vec::with_capacity(4);
                 let mut buf = [0u8; 4096];
                 while !stop_rx.load(Ordering::Acquire) {
@@ -359,7 +302,15 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
                                 continue;
                             }
                         }
-                        if let Ok(pkt) = bincode::deserialize::<AudioPacket>(&buf[..len]) {
+                        if let Ok(WirePacket::Audio(pkt)) = bincode::deserialize::<WirePacket>(&buf[..len]) {
+                            if matches!(
+                                guard.validate_audio(&pkt, &mut fec),
+                                PacketAccept::RejectedVersion
+                                    | PacketAccept::RejectedHub
+                                    | PacketAccept::RejectedStaleEpoch
+                            ) {
+                                continue;
+                            }
                             if let Some(m) = cfg.drop_mod {
                                 if deterministic_hash(cfg.id, pkt.sequence_number) % m == 0 {
                                     continue;
@@ -390,6 +341,8 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
                     if !stalled {
                         let t1 = local_now(Instant::now());
                         let p = SyncPing {
+                            protocol_version: PROTOCOL_VERSION,
+                            target_hub_id: HUB_ID,
                             client_send_time: t1.round().max(0.0) as u64,
                             client_id: cfg.id,
                             underruns: un_ping.load(Ordering::Relaxed),
@@ -433,7 +386,7 @@ fn sixteen_heterogeneous_devices_stay_synced_under_stress_scenarios() {
 
                 let l_now = local_now(Instant::now());
                 let master_now = (l_now + theta + (alpha - 1.0) * (l_now - t_ref)).max(0.0);
-                let speaker_now = master_now + cfg.hw_latency_us;
+                let speaker_now = speaker_time_for_trim(master_now, cfg.hw_latency_us, 0);
                 let collect_tail = elapsed >= 7_000;
 
                 engine.render(cb_frames, true, speaker_now, |_, l, _r| {
