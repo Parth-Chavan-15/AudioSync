@@ -39,7 +39,9 @@ impl FecReceiver {
         out.clear();
 
         if let Some(prev_hi) = self.highest_seq {
-            if packet.sequence_number.saturating_add(128) < prev_hi {
+            let is_short_restart =
+                packet.sequence_number < 16 && packet.sequence_number.saturating_add(16) < prev_hi;
+            if is_short_restart || packet.sequence_number.saturating_add(128) < prev_hi {
                 // Sender restarted or capture reset its sequence counter: reset FEC history cleanly.
                 self.recent_seqs.clear();
                 self.highest_seq = None;

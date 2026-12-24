@@ -7,8 +7,10 @@ pub mod protocol;
 
 #[cfg(test)]
 mod tests {
-    use crate::clock::{ClockState, MonoClock};
-    use crate::codec::{decode_adpcm4_stereo, decode_pcm16, encode_adpcm4_stereo, encode_pcm16};
+    use crate::clock::{now_micros, ClockState, MonoClock};
+    use crate::codec::{
+        decode_adpcm4_stereo, decode_pcm16, decode_slice, encode_adpcm4_stereo, encode_pcm16,
+    };
     use crate::fec::FecReceiver;
     use crate::playout::PlayoutEngine;
     use crate::protocol::{AudioEncoding, AudioPacket, DecodedAudioFrame, FecSlice};
@@ -398,5 +400,241 @@ mod tests {
         );
         assert_eq!(out.len(), 2, "Recovered seq 1 + primary seq 2 after sender reset");
         assert_eq!(fec.drops_recovered, 1);
+    }
+
+    #[test]
+    fn decode_slice_mono_adpcm_produces_mono_frames_not_stereo_doubled() {
+        let frames = 160usize;
+        let mut mono = Vec::with_capacity(frames);
+        let mut stereo = Vec::with_capacity(frames * 2);
+        for f in 0..frames {
+            let phase = 2.0 * std::f64::consts::PI * 440.0 * f as f64 / 48_000.0;
+            let s = (phase.sin() * 0.65) as f32;
+            mono.push(s);
+            stereo.push(s);
+            stereo.push(s);
+        }
+
+        let encoded = encode_adpcm4_stereo(&stereo);
+        let decoded_mono = decode_slice(&encoded, frames, 1, AudioEncoding::Adpcm4);
+        assert_eq!(decoded_mono.len(), frames);
+
+        let rms_err: f32 = (mono
+            .iter()
+            .zip(decoded_mono.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / frames as f32)
+            .sqrt();
+        assert!(rms_err < 0.025, "Mono ADPCM4 RMS error too high: {rms_err}");
+
+        let decoded_stereo = decode_slice(&encoded, frames, 2, AudioEncoding::Adpcm4);
+        assert_eq!(decoded_stereo.len(), frames * 2);
+    }
+
+    #[test]
+    fn fec_resets_after_short_broadcast_under_128_packets() {
+        let mut fec = FecReceiver::new();
+        let mut out = Vec::new();
+        let s0 = sine_stereo(160, 0, 440.0, 48_000);
+        let s1 = sine_stereo(160, 160, 440.0, 48_000);
+
+        // Prior short broadcast stopped at seq 24 (<128 packets)
+        for seq in 0u64..=24u64 {
+            fec.ingest(
+                &AudioPacket {
+                    sequence_number: seq,
+                    target_play_time: 5_000_000 + seq * 3_333,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    primary_frames: 160,
+                    primary_encoding: AudioEncoding::Adpcm4,
+                    primary_data: encode_adpcm4_stereo(&s0),
+                    fec_slices: vec![],
+                },
+                &mut out,
+            );
+            assert_eq!(out.len(), 1);
+        }
+
+        // Hub restarts from seq 0: packet 0 must NOT be dropped as duplicate
+        fec.ingest(
+            &AudioPacket {
+                sequence_number: 0,
+                target_play_time: 100_000,
+                sample_rate: 48_000,
+                channels: 2,
+                primary_frames: 160,
+                primary_encoding: AudioEncoding::Adpcm4,
+                primary_data: encode_adpcm4_stereo(&s0),
+                fec_slices: vec![],
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 1, "seq 0 after <128-pkt restart must not be dropped");
+        assert_eq!(out[0].sequence_number, 0);
+
+        // Drop seq 1, receive seq 2 with seq-1 FEC
+        fec.ingest(
+            &AudioPacket {
+                sequence_number: 2,
+                target_play_time: 106_666,
+                sample_rate: 48_000,
+                channels: 2,
+                primary_frames: 160,
+                primary_encoding: AudioEncoding::Adpcm4,
+                primary_data: encode_adpcm4_stereo(&s0),
+                fec_slices: vec![FecSlice {
+                    seq_offset: 1,
+                    target_offset_us: 3_333,
+                    frames: 160,
+                    encoding: AudioEncoding::Adpcm4,
+                    data: encode_adpcm4_stereo(&s1),
+                }],
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 2, "Expected recovered seq 1 + primary seq 2");
+        assert_eq!(fec.drops_recovered, 1);
+        assert_eq!(fec.drops_unrecovered, 0);
+
+        // Edge case: short broadcast (<128 pkts) restarts, seq 0 drops, first arriving packet is seq 1
+        let mut fec2 = FecReceiver::new();
+        for seq in 0u64..=30u64 {
+            fec2.ingest(
+                &AudioPacket {
+                    sequence_number: seq,
+                    target_play_time: 5_000_000 + seq * 3_333,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    primary_frames: 160,
+                    primary_encoding: AudioEncoding::Adpcm4,
+                    primary_data: encode_adpcm4_stereo(&s0),
+                    fec_slices: vec![],
+                },
+                &mut out,
+            );
+        }
+        fec2.ingest(
+            &AudioPacket {
+                sequence_number: 1,
+                target_play_time: 103_333,
+                sample_rate: 48_000,
+                channels: 2,
+                primary_frames: 160,
+                primary_encoding: AudioEncoding::Adpcm4,
+                primary_data: encode_adpcm4_stereo(&s1),
+                fec_slices: vec![],
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 1, "seq 1 after dropped seq 0 on restart must not be dropped");
+        assert_eq!(out[0].sequence_number, 1);
+        assert_eq!(fec2.drops_unrecovered, 0);
+    }
+
+    #[test]
+    fn playout_reports_underrun_on_high_latency_pre_start_starvation() {
+        let (tx, rx) = bounded::<DecodedAudioFrame>(64);
+        let mut engine = PlayoutEngine::new(rx, 48_000);
+
+        // Empty queue before any packets arrive must not report false underruns
+        engine.render(192, true, 1_000_000.0, |_, _, _| {});
+        assert!(!engine.started);
+        assert_eq!(engine.underruns, 0);
+
+        // High-latency BT A2DP / HAL: speaker clock (1.20s) is past target_play_time + duration (1.00s + 3.33ms)
+        let samples = sine_stereo(160, 0, 440.0, 48_000);
+        tx.send(DecodedAudioFrame {
+            sequence_number: 0,
+            target_play_time: 1_000_000,
+            sample_rate: 48_000,
+            channels: 2,
+            samples: samples.clone(),
+        })
+        .unwrap();
+        tx.send(DecodedAudioFrame {
+            sequence_number: 1,
+            target_play_time: 1_003_333,
+            sample_rate: 48_000,
+            channels: 2,
+            samples: samples.clone(),
+        })
+        .unwrap();
+
+        engine.render(192, true, 1_200_000.0, |_, _, _| {});
+        assert!(!engine.started);
+        assert!(engine.queue.is_empty());
+        assert_eq!(engine.underruns, 1);
+
+        // Subsequent empty callback without expired packets does not inflate underruns
+        engine.render(192, true, 1_204_000.0, |_, _, _| {});
+        assert_eq!(engine.underruns, 1);
+
+        // Once Hub ramps buffer above speaker latency, playout locks cleanly
+        tx.send(DecodedAudioFrame {
+            sequence_number: 2,
+            target_play_time: 1_210_000,
+            sample_rate: 48_000,
+            channels: 2,
+            samples,
+        })
+        .unwrap();
+        engine.render(192, true, 1_208_000.0, |_, _, _| {});
+        assert!(engine.started);
+        assert_eq!(engine.underruns, 1);
+    }
+
+    #[test]
+    fn playout_queue_overflow_fades_smoothly_without_hard_jump() {
+        let (tx, rx) = bounded::<DecodedAudioFrame>(512);
+        let mut engine = PlayoutEngine::new(rx, 48_000);
+        let frames = 160usize;
+        let dur_us = 3_333u64;
+        let base_us = 1_000_000u64;
+
+        for seq in 0..10u64 {
+            tx.send(DecodedAudioFrame {
+                sequence_number: seq,
+                target_play_time: base_us + seq * dur_us,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: sine_stereo(frames, seq as usize * frames, 440.0, 48_000),
+            })
+            .unwrap();
+        }
+
+        let mut prev_l = 0.0f32;
+        let mut sim_us = base_us as f64;
+        for _ in 0..5 {
+            engine.render(192, true, sim_us, |_, l, _| prev_l = l);
+            sim_us += 4_000.0;
+        }
+        assert!(engine.started);
+        assert!(prev_l.abs() > 0.3, "Expected active waveform before overflow");
+
+        // Trigger queue overflow (> 240 packets)
+        for seq in 10..265u64 {
+            tx.send(DecodedAudioFrame {
+                sequence_number: seq,
+                target_play_time: base_us + seq * dur_us,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: sine_stereo(frames, seq as usize * frames, 440.0, 48_000),
+            })
+            .unwrap();
+        }
+
+        let mut max_jump = 0.0f32;
+        for _ in 0..20 {
+            engine.render(192, true, sim_us, |_, l, _| {
+                max_jump = max_jump.max((l - prev_l).abs());
+                prev_l = l;
+            });
+            sim_us += 4_000.0;
+        }
+        assert!(engine.started, "Expected clean re-lock after overflow fade");
+        assert!(max_jump < 0.18, "Hard sample jump on overflow: max_jump={max_jump}");
+        assert!(now_micros() > 0);
     }
 }

@@ -3,11 +3,23 @@ name = "sync_audio_engine"
 version = "0.1.0"
 edition = "2021"
 
-# The library target exports only the shared wire-protocol types (protocol.rs).
-# The two binary targets (server, client) are standalone test tools that use
-# cpal and tokio — those heavier deps are listed below so the bins can compile.
-# When audio_hub and audio_node_mobile depend on this crate as a path dep they
-# only need serde + bincode (the protocol structs); Cargo compiles only the lib.
+# The library target exports the shared protocol, codec, FEC, clock, net, and playout engine.
+# The two binary targets (server, client) are standalone test tools that require `cpal` and
+# full `tokio` behind the `harness` feature so `audio_hub` and `audio_node_mobile` never link `cpal`.
+
+[features]
+default = []
+harness = ["dep:cpal", "tokio/full"]
+
+[[bin]]
+name = "server"
+path = "src/bin/server.rs"
+required-features = ["harness"]
+
+[[bin]]
+name = "client"
+path = "src/bin/client.rs"
+required-features = ["harness"]
 
 [dependencies]
 # Required by lib (protocol structs, pure-Rust FEC codec, seqlock clock, playout & socket tuning)
@@ -15,7 +27,7 @@ bincode = "1.3.3"
 crossbeam-channel = "0.5"
 serde = { version = "1.0.228", features = ["derive"] }
 socket2 = "0.6"
+tokio = { version = "1.52.3", default-features = false, features = ["net"] }
 
 # Required by src/bin/* test harness only
-cpal = "0.15.3"
-tokio = { version = "1.52.3", features = ["full"] }
+cpal = { version = "0.15.3", optional = true }

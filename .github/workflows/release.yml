@@ -33,6 +33,9 @@ jobs:
       - name: Run workspace unit tests
         run: cargo test --workspace
 
+      - name: Run sync_audio_engine harness tests
+        run: cargo test -p sync_audio_engine --features harness
+
       - name: Install Hub frontend dependencies & build release
         working-directory: audio_hub
         run: |
@@ -56,7 +59,7 @@ jobs:
           path: release-artifacts/*
 
   build-android:
-    name: Android Node (Universal 4-ABI APK)
+    name: Android Node (arm64-v8a + Universal APKs)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -98,20 +101,27 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
 
       - name: Test shared sync engine
-        run: cargo test --lib -p sync_audio_engine
+        run: |
+          cargo test --lib -p sync_audio_engine
+          cargo test -p sync_audio_engine --features harness
 
-      - name: Build Universal Release APK
+      - name: Build Universal & Split Release APKs
         working-directory: audio_node_mobile
         run: |
           chmod +x src-tauri/gen/android/gradlew
           npm ci
-          npm run tauri android build -- --apk
+          npm run tauri android build -- --apk -t aarch64 -t armv7
+          npm run tauri android build -- --apk --split-per-abi -t aarch64
 
-      - name: Stage Android release APK
+      - name: Stage Android release APKs
         run: |
           mkdir -p release-artifacts
-          cp audio_node_mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk \
-             release-artifacts/AudioSync-Android-Universal.apk
+          UNIVERSAL_APK=$(find audio_node_mobile/src-tauri/gen/android/app/build/outputs/apk -type f -name "*universal*release*.apk" | head -n 1)
+          ARM64_APK=$(find audio_node_mobile/src-tauri/gen/android/app/build/outputs/apk -type f \( -name "*arm64*release*.apk" -o -name "*aarch64*release*.apk" \) | head -n 1)
+          if [ -z "$UNIVERSAL_APK" ]; then echo "Universal release APK not found" >&2; exit 1; fi
+          if [ -z "$ARM64_APK" ]; then echo "arm64-v8a release APK not found" >&2; exit 1; fi
+          cp "$UNIVERSAL_APK" release-artifacts/AudioSync-Android-Universal.apk
+          cp "$ARM64_APK" release-artifacts/AudioSync-Android-arm64-v8a.apk
 
       - name: Upload Android build artifact
         uses: actions/upload-artifact@v4
@@ -142,6 +152,7 @@ jobs:
           files: |
             release-artifacts/AudioSync-Hub-Windows-Setup.exe
             release-artifacts/AudioSync-Hub-Windows-Portable.exe
+            release-artifacts/AudioSync-Android-arm64-v8a.apk
             release-artifacts/AudioSync-Android-Universal.apk
             release-artifacts/setup-pc-speaker-sync.ps1
             release-artifacts/SHA256SUMS.txt

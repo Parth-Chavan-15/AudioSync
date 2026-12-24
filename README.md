@@ -275,12 +275,12 @@ $$\text{Clock Offset} = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
 ## 🚀 Quick Setup
 
 > [!TIP]
-> **Ready in 2 minutes with no coding tools.** Download the Windows app and the universal Android APK, join the same network, and press play. Supports **1, 2, 5, or 15+ Android phones and tablets at the same time** (Android 7.0 or newer).
+> **Ready in 2 minutes with no coding tools.** Download the Windows app and the Android APK, join the same network, and press play. Supports **1, 2, 5, or 15+ Android phones and tablets at the same time** (Android 7.0 or newer).
 
 | What You Need | Where It Runs | Download |
 | :--- | :--- | :--- |
 | **AudioSync Hub** | Your Windows 10 or Windows 11 PC | `AudioSync-Hub-Windows-Setup.exe` *(installer)* **or** `AudioSync-Hub-Windows-Portable.exe` *(no install)* from **[Releases](https://github.com/Parth-Chavan-15/AudioSync/releases/latest)** |
-| **AudioSync Node** | Every Android phone or tablet you want as a speaker | `AudioSync-Android-Universal.apk` *(works on every Android CPU)* from **[Releases](https://github.com/Parth-Chavan-15/AudioSync/releases/latest)** |
+| **AudioSync Node** | Every Android phone or tablet you want as a speaker | `AudioSync-Android-arm64-v8a.apk` *(recommended slim 64-bit APK)* **or** `AudioSync-Android-Universal.apk` *(works on every Android CPU)* from **[Releases](https://github.com/Parth-Chavan-15/AudioSync/releases/latest)** |
 
 ---
 
@@ -292,7 +292,7 @@ $$\text{Clock Offset} = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
    - When opening the file, if Windows SmartScreen says **"Windows protected your PC"**: click **`More info`** → **`Run anyway`**.
    *(Want to double-check the download first? See [Security & Verification](#-security--verification) below.)*
 3. Play any audio on your PC (Spotify, YouTube, VLC, or a browser tab).
-4. Open **Audio Control Center**, and click **`START AUDIO BROADCAST`**. Wait for the green status **`Broadcast Engine Initialized and Verified.`**.
+4. Open **AudioSync Hub**, and click **`Start Audio Broadcast`**. Wait for the status **`Broadcast Engine Initialized and Verified.`**.
 5. **Allow Windows Defender Firewall when prompted:** check **BOTH `Private` AND `Public` networks**, then click **Allow**.
    - *(Why both? Windows labels Mobile Hotspots as **Public** networks by default. If you already closed the popup, open **Windows Defender Firewall → Allow an app through firewall**, find AudioSync Hub, and enable both `Private` and `Public`, or allow inbound UDP ports `8080` and `8081`.)*
 
@@ -302,10 +302,10 @@ $$\text{Clock Offset} = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
 
 1. Connect your Windows PC and **all Android phones or tablets** to the **same network** — home Wi-Fi, a PC or phone Mobile Hotspot, **or** USB tethering.
    - *(Tip: Avoid university or office Wi-Fi networks with Access Point / Client Isolation, which blocks devices on the same Wi-Fi from talking to each other.)*
-2. On **each phone or tablet**, open **[AudioSync Releases](https://github.com/Parth-Chavan-15/AudioSync/releases/latest)** in Chrome and download **`AudioSync-Android-Universal.apk`**.
+2. On **each phone or tablet**, open **[AudioSync Releases](https://github.com/Parth-Chavan-15/AudioSync/releases/latest)** in Chrome and download **`AudioSync-Android-arm64-v8a.apk`** *(recommended slim build for modern 64-bit phones)* or **`AudioSync-Android-Universal.apk`** *(universal fallback)*.
    - Open the downloaded `.apk` → if Android asks permission to install unknown apps, tap **Settings → Allow from this source** → tap **Install**.
-3. Open **Audio Node** on each phone and tap **`CONNECT & SYNC`**.
-4. Within ~1 second the status switches to **`ACTIVE SYNC`**, and each phone's IP address appears as **`● SYNCED`** inside your Windows Hub. Let audio play for ~25–30 seconds so long-window crystal drift locks in completely.
+3. Open **AudioSync Node** (`audio_node_mobile`) on each phone and tap **`CONNECT & SYNC`**.
+4. Within ~1 second the status switches to **`ACTIVE SYNC`**, and each phone's IP address appears as **`SYNCED`** inside your Windows Hub. Let audio play for ~25–30 seconds so long-window crystal drift locks in completely.
 
 ---
 
@@ -373,6 +373,7 @@ Run from the `AudioSync` repository root unless noted:
 ```powershell
 # 1. Run shared engine, Hub, Node & 16-device UDP stress tests
 cargo test --workspace
+cargo test -p sync_audio_engine --features harness
 
 # 2. Run Windows Hub in dev mode, or build standalone audio_hub.exe
 cd audio_hub
@@ -381,7 +382,7 @@ npm run tauri dev
 npm run tauri build -- --bundles nsis
 cd ..
 
-# 3. Build Universal 4-ABI Android Release APK
+# 3. Build Split (arm64-v8a / armeabi-v7a) & Universal Android Release APKs
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 $env:NDK_HOME = "$env:ANDROID_HOME\ndk\27.0.12077973"
 cd audio_node_mobile
@@ -389,7 +390,7 @@ npm run tauri android build -- --apk
 cd ..
 ```
 
-The universal APK is written to `audio_node_mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/`.
+The generated split and universal APKs are written under `audio_node_mobile/src-tauri/gen/android/app/build/outputs/apk/`.
 
 <details>
 <summary><strong>Optional: 1-PC Loopback Metronome Test (No Phone Needed)</strong></summary>
@@ -398,10 +399,10 @@ Verify clock calibration and packet recovery locally on a single PC using a synt
 
 ```powershell
 # Terminal 1 (from AudioSync root)
-cargo run --package sync_audio_engine --bin server
+cargo run --package sync_audio_engine --features harness --bin server
 
 # Terminal 2 (from AudioSync root)
-cargo run --package sync_audio_engine --bin client
+cargo run --package sync_audio_engine --features harness --bin client
 ```
 
 </details>
@@ -412,7 +413,7 @@ cargo run --package sync_audio_engine --bin client
 
 ## 🔐 Security & Verification
 
-- **Open Source & Reproducible CI Releases:** Every line of AudioSync is open source in this repository, and official release downloads (`AudioSync-Hub-Windows-Setup.exe`, `AudioSync-Hub-Windows-Portable.exe`, and `AudioSync-Android-Universal.apk`) are built cleanly from public source by GitHub Actions alongside a `SHA256SUMS.txt` checksum manifest.
+- **Open Source & Reproducible CI Releases:** Every line of AudioSync is open source in this repository, and official release downloads (`AudioSync-Hub-Windows-Setup.exe`, `AudioSync-Hub-Windows-Portable.exe`, `AudioSync-Android-arm64-v8a.apk`, and `AudioSync-Android-Universal.apk`) are built cleanly from public source by GitHub Actions alongside a `SHA256SUMS.txt` checksum manifest.
 - **No Disabled Windows Security Required:** AudioSync never asks you to disable Secure Boot or enable Test-Signing mode. Optional PC-speaker lockstep uses official Microsoft WHQL-signed **VB-Audio Virtual Cable** downloaded directly from the author.
 - **Verify Downloaded Files Locally:** Compare any release download against `SHA256SUMS.txt`:
   ```powershell

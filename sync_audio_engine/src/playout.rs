@@ -66,7 +66,8 @@ impl PlayoutEngine {
         (l, r)
     }
 
-    fn drain_packets(&mut self) {
+    fn drain_packets(&mut self) -> bool {
+        let mut overflowed = false;
         while let Ok(pkt) = self.pkt_rx.try_recv() {
             if Self::packet_frames(&pkt) == 0 || pkt.sample_rate == 0 {
                 continue;
@@ -93,11 +94,13 @@ impl PlayoutEngine {
 
             while self.queue.len() > 240 {
                 self.queue.pop_front();
+                overflowed = true;
                 if self.queue.len() == 240 {
                     self.started = false;
                 }
             }
         }
+        overflowed
     }
 
     fn update_headroom(&mut self, speaker_master_now_us: f64) {
@@ -110,19 +113,25 @@ impl PlayoutEngine {
         };
     }
 
+    #[inline]
+    fn decay_last_sample(&mut self) -> (f32, f32) {
+        if self.last_l.abs() > 1e-5 || self.last_r.abs() > 1e-5 {
+            self.last_l *= 0.85;
+            self.last_r *= 0.85;
+        } else {
+            self.last_l = 0.0;
+            self.last_r = 0.0;
+        }
+        (self.last_l, self.last_r)
+    }
+
     fn fade_to_zero<F>(&mut self, start_idx: usize, out_frames: usize, write_stereo: &mut F)
     where
         F: FnMut(usize, f32, f32),
     {
         for i in start_idx..out_frames {
-            if self.last_l.abs() > 1e-5 || self.last_r.abs() > 1e-5 {
-                self.last_l *= 0.85;
-                self.last_r *= 0.85;
-            } else {
-                self.last_l = 0.0;
-                self.last_r = 0.0;
-            }
-            write_stereo(i, self.last_l, self.last_r);
+            let (l, r) = self.decay_last_sample();
+            write_stereo(i, l, r);
         }
         self.started = false;
         self.gap_frames_remaining = 0;
@@ -140,11 +149,19 @@ impl PlayoutEngine {
     ) where
         F: FnMut(usize, f32, f32),
     {
-        self.drain_packets();
+        let was_started = self.started;
+        let overflowed = self.drain_packets();
 
         if !connected || out_frames == 0 {
             self.fade_to_zero(0, out_frames, &mut write_stereo);
             self.queue_headroom_us = 0;
+            return;
+        }
+
+        // Queue overflow dropped the active front packet; fade out smoothly before re-locking next callback.
+        if overflowed && was_started {
+            self.fade_to_zero(0, out_frames, &mut write_stereo);
+            self.update_headroom(speaker_master_now_us);
             return;
         }
 
@@ -153,17 +170,23 @@ impl PlayoutEngine {
 
         // Initial sample-accurate phase lock
         if !self.started {
+            let mut dropped_expired = false;
             while let Some(front) = self.queue.front() {
                 if (front.target_play_time as f64) + Self::packet_duration_us(front)
                     <= speaker_master_now_us
                 {
                     self.queue.pop_front();
+                    dropped_expired = true;
                 } else {
                     break;
                 }
             }
 
             let Some(front) = self.queue.front() else {
+                if dropped_expired {
+                    // Report pre-start starvation (e.g. high-latency BT A2DP / HAL) so Hub ramps buffer up.
+                    self.underruns = self.underruns.saturating_add(1);
+                }
                 self.fade_to_zero(0, out_frames, &mut write_stereo);
                 self.update_headroom(speaker_master_now_us);
                 return;
@@ -182,7 +205,8 @@ impl PlayoutEngine {
                     .round() as usize;
                 let lead_silence = lead_silence.min(out_frames);
                 for i in 0..lead_silence {
-                    write_stereo(i, 0.0, 0.0);
+                    let (l, r) = self.decay_last_sample();
+                    write_stereo(i, l, r);
                 }
                 out_idx = lead_silence;
                 self.src_pos = 0.0;
@@ -245,9 +269,8 @@ impl PlayoutEngine {
 
         while out_idx < out_frames {
             if self.gap_frames_remaining > 0 {
-                self.last_l *= 0.85;
-                self.last_r *= 0.85;
-                write_stereo(out_idx, self.last_l, self.last_r);
+                let (l, r) = self.decay_last_sample();
+                write_stereo(out_idx, l, r);
                 self.gap_frames_remaining -= 1;
                 if self.gap_frames_remaining == 0 {
                     self.fade_gain = 0.0;

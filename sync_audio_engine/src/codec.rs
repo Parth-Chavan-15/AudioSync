@@ -211,13 +211,13 @@ pub fn decode_slice(
             decoded.truncate(expected_samples);
             decoded
         }
-        AudioEncoding::Adpcm4 => {
-            if channels == 2 {
-                decode_adpcm4_stereo(data, frames)
-            } else {
-                // Mono or non-stereo ADPCM fallback: decode stereo layout cleanly
-                decode_adpcm4_stereo(data, frames)
-            }
-        }
+        AudioEncoding::Adpcm4 => match channels {
+            0 => Vec::new(),
+            1 => decode_adpcm4_stereo(data, frames)
+                .chunks_exact(2)
+                .map(|lr| 0.5 * (lr[0] + lr[1]))
+                .collect(),
+            _ => decode_adpcm4_stereo(data, frames),
+        },
     }
 }

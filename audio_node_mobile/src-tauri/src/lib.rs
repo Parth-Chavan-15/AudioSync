@@ -14,12 +14,13 @@ use oboe::{
 };
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 #[cfg(target_os = "android")]
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
-use std::time::Duration;
-use tauri::{command, AppHandle, Emitter, State};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{command, AppHandle, Emitter, Manager, State};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -39,10 +40,17 @@ struct SyncTelemetry {
     latency: f64,
     buffer_ms: f64,
     drops_recovered: u32,
+    rms: f32,
+}
+
+struct SessionControl {
+    active_cancel: Option<Arc<AtomicBool>>,
+    is_connecting: bool,
+    is_connected: bool,
 }
 
 struct AppState {
-    is_connected: Arc<AtomicBool>,
+    session: Mutex<SessionControl>,
 }
 
 struct NodeStats {
@@ -52,18 +60,34 @@ struct NodeStats {
     drops_unrecovered: AtomicU32,
     queue_headroom_us: AtomicI32,
     playout_buffer_us: AtomicU32,
+    rms_bits: AtomicU32,
 }
 
 struct ConnectGuard {
-    flag: Arc<AtomicBool>,
+    session_flag: Arc<AtomicBool>,
+    app_handle: AppHandle,
     defused: bool,
 }
 
 impl Drop for ConnectGuard {
     fn drop(&mut self) {
         if !self.defused {
-            self.flag.store(false, Ordering::Release);
+            self.session_flag.store(false, Ordering::Release);
+            if let Some(state) = self.app_handle.try_state::<AppState>() {
+                let mut ctrl = state.session.lock().unwrap();
+                if ctrl
+                    .active_cancel
+                    .as_ref()
+                    .is_some_and(|f| Arc::ptr_eq(f, &self.session_flag))
+                {
+                    ctrl.active_cancel = None;
+                    ctrl.is_connecting = false;
+                    ctrl.is_connected = false;
+                }
+            }
+            clear_active_session_if_matches(&self.session_flag);
             release_android_sync_locks();
+            let _ = self.app_handle.emit("connection-state", false);
         }
     }
 }
@@ -75,6 +99,8 @@ struct HwLatencyFilter {
     warmup_samples_us: Vec<f64>,
     warmup_callbacks: u32,
     settled: bool,
+    from_seed: bool,
+    diverge_streak: u32,
     estimate_us: f64,
 }
 
@@ -85,7 +111,20 @@ impl HwLatencyFilter {
             warmup_samples_us: Vec::with_capacity(16),
             warmup_callbacks: 0,
             settled: false,
+            from_seed: false,
+            diverge_streak: 0,
             estimate_us: default_us,
+        }
+    }
+
+    fn from_settled_seed(seed_us: f64) -> Self {
+        Self {
+            warmup_samples_us: Vec::new(),
+            warmup_callbacks: 0,
+            settled: true,
+            from_seed: true,
+            diverge_streak: 0,
+            estimate_us: seed_us.clamp(1_000.0, 500_000.0),
         }
     }
 
@@ -104,7 +143,19 @@ impl HwLatencyFilter {
                 }
                 return None;
             }
-            self.estimate_us = self.estimate_us * 0.9995 + measured_us * 0.0005;
+
+            if self.from_seed && (measured_us - self.estimate_us).abs() > 8_000.0 {
+                self.diverge_streak += 1;
+                if self.diverge_streak >= 6 {
+                    // Reopened onto a different audio route (e.g., speaker <-> Bluetooth).
+                    self.estimate_us = self.estimate_us * 0.75 + measured_us * 0.25;
+                } else {
+                    self.estimate_us = self.estimate_us * 0.9995 + measured_us * 0.0005;
+                }
+            } else {
+                self.diverge_streak = 0;
+                self.estimate_us = self.estimate_us * 0.9995 + measured_us * 0.0005;
+            }
             return Some(self.estimate_us);
         }
 
@@ -168,11 +219,31 @@ fn weighted_ols(clean: &[(f64, f64, f64)], allow_slope: bool) -> (f64, f64, f64)
     (mean_x, mean_y, m)
 }
 
+fn compute_v4_broadcast_and_gateway(ip: Ipv4Addr, prefix_len: u8) -> (Ipv4Addr, Ipv4Addr) {
+    let ip_u32 = u32::from(ip);
+    let mask = if prefix_len == 0 || prefix_len > 32 {
+        0xFFFF_FF00u32
+    } else if prefix_len == 32 {
+        0xFFFF_FFFFu32
+    } else {
+        !0u32 << (32 - prefix_len)
+    };
+    let net = ip_u32 & mask;
+    let bcast = net | !mask;
+    let gw = if prefix_len >= 31 { net } else { net | 1 };
+    (Ipv4Addr::from(bcast), Ipv4Addr::from(gw))
+}
+
 #[cfg(target_os = "android")]
 mod android_bridge {
-    use jni::objects::{GlobalRef, JObject, JString, JValue};
+    use super::{compute_v4_broadcast_and_gateway, AppState, SyncTelemetry};
+    use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+    use jni::sys::jint;
     use jni::{JNIEnv, JavaVM};
-    use std::sync::Mutex;
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tauri::{AppHandle, Emitter, Manager};
 
     struct HeldLocks {
         wake_lock: Option<GlobalRef>,
@@ -181,12 +252,45 @@ mod android_bridge {
     }
 
     static HELD_LOCKS: Mutex<Option<HeldLocks>> = Mutex::new(None);
+    static FGS_STARTED: AtomicBool = AtomicBool::new(false);
+    pub static AUDIO_MUTED_BY_FOCUS: AtomicBool = AtomicBool::new(false);
+    pub static AUDIO_DUCKED_BY_FOCUS: AtomicBool = AtomicBool::new(false);
+    static ACTIVE_SESSION: Mutex<Option<(Arc<AtomicBool>, AppHandle)>> = Mutex::new(None);
+
+    pub fn set_active_session(flag: Arc<AtomicBool>, app: AppHandle) {
+        *ACTIVE_SESSION.lock().unwrap() = Some((flag, app));
+    }
+
+    pub fn clear_active_session_if_matches(flag: &Arc<AtomicBool>) {
+        let mut slot = ACTIVE_SESSION.lock().unwrap();
+        if slot.as_ref().is_some_and(|(f, _)| Arc::ptr_eq(f, flag)) {
+            *slot = None;
+        }
+    }
 
     fn jni_clear_err(env: &mut JNIEnv<'_>, label: &str) {
         if env.exception_check().unwrap_or(false) {
             eprintln!("ANDROID JNI exception at {}", label);
             let _ = env.exception_describe();
             let _ = env.exception_clear();
+        }
+    }
+
+    fn release_held_locks_only(env: &mut JNIEnv<'_>) {
+        let Some(held) = HELD_LOCKS.lock().unwrap().take() else {
+            return;
+        };
+        for opt in [&held.mcast_lock, &held.wifi_lock, &held.wake_lock] {
+            if let Some(ref g) = opt {
+                if let Ok(is_held) =
+                    env.call_method(g.as_obj(), "isHeld", "()Z", &[]).and_then(|v| v.z())
+                {
+                    if is_held {
+                        let _ = env.call_method(g.as_obj(), "release", "()V", &[]);
+                    }
+                }
+                jni_clear_err(env, "releaseSyncLock");
+            }
         }
     }
 
@@ -202,6 +306,9 @@ mod android_bridge {
         let Ok(mut env) = vm.attach_current_thread() else {
             return;
         };
+
+        // Release any prior locks before acquiring fresh ones so rapid reconnects never leak.
+        release_held_locks_only(&mut env);
 
         let raw_ctx = unsafe { JObject::from_raw(ctx_info.context().cast()) };
         let app_ctx_res = env.call_method(
@@ -235,7 +342,7 @@ mod android_bridge {
         let mut wifi_ref: Option<GlobalRef> = None;
         let mut mcast_ref: Option<GlobalRef> = None;
 
-        // 1. PARTIAL_WAKE_LOCK via PowerManager
+        // 1. PARTIAL_WAKE_LOCK via PowerManager (indefinite until explicitly released)
         if let Ok(svc_name) = env.new_string("power") {
             if let Ok(pm_val) = env.call_method(
                 &app_ctx,
@@ -260,12 +367,7 @@ mod android_bridge {
                                             "(Z)V",
                                             &[JValue::Bool(0)],
                                         );
-                                        let _ = env.call_method(
-                                            &wl,
-                                            "acquire",
-                                            "(J)V",
-                                            &[JValue::Long(14_400_000)],
-                                        );
+                                        let _ = env.call_method(&wl, "acquire", "()V", &[]);
                                         if let Ok(g) = env.new_global_ref(&wl) {
                                             wake_ref = Some(g);
                                         }
@@ -350,14 +452,6 @@ mod android_bridge {
             mcast_ref.is_some()
         );
 
-        let _ = env.call_static_method(
-            "com/parth/audionode/SyncForegroundService",
-            "start",
-            "(Landroid/content/Context;)V",
-            &[JValue::Object(&app_ctx)],
-        );
-        jni_clear_err(&mut env, "SyncForegroundService.start");
-
         *HELD_LOCKS.lock().unwrap() = Some(HeldLocks {
             wake_lock: wake_ref,
             wifi_lock: wifi_ref,
@@ -365,10 +459,9 @@ mod android_bridge {
         });
     }
 
-    pub fn release_sync_locks() {
-        let locks = HELD_LOCKS.lock().unwrap().take();
+    pub fn start_foreground_service() {
         let ctx_info = ndk_context::android_context();
-        if ctx_info.vm().is_null() {
+        if ctx_info.vm().is_null() || ctx_info.context().is_null() {
             return;
         }
         let Ok(vm) = (unsafe { JavaVM::from_raw(ctx_info.vm().cast()) }) else {
@@ -378,7 +471,47 @@ mod android_bridge {
             return;
         };
 
-        if !ctx_info.context().is_null() {
+        let raw_ctx = unsafe { JObject::from_raw(ctx_info.context().cast()) };
+        let app_ctx_res = env.call_method(
+            &raw_ctx,
+            "getApplicationContext",
+            "()Landroid/content/Context;",
+            &[],
+        );
+        std::mem::forget(raw_ctx);
+
+        if let Ok(Ok(app_ctx)) = app_ctx_res.map(|v| v.l()) {
+            if !app_ctx.is_null() {
+                FGS_STARTED.store(true, Ordering::Release);
+                let _ = env.call_static_method(
+                    "com/parth/audionode/SyncForegroundService",
+                    "start",
+                    "(Landroid/content/Context;)V",
+                    &[JValue::Object(&app_ctx)],
+                );
+                jni_clear_err(&mut env, "SyncForegroundService.start");
+            }
+        } else {
+            jni_clear_err(&mut env, "SyncForegroundService.start getApplicationContext");
+        }
+    }
+
+    pub fn release_sync_locks() {
+        let ctx_info = ndk_context::android_context();
+        if ctx_info.vm().is_null() {
+            let _ = HELD_LOCKS.lock().unwrap().take();
+            return;
+        }
+        let Ok(vm) = (unsafe { JavaVM::from_raw(ctx_info.vm().cast()) }) else {
+            let _ = HELD_LOCKS.lock().unwrap().take();
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            let _ = HELD_LOCKS.lock().unwrap().take();
+            return;
+        };
+
+        if FGS_STARTED.swap(false, Ordering::AcqRel) && !ctx_info.context().is_null() {
             let raw_ctx = unsafe { JObject::from_raw(ctx_info.context().cast()) };
             if let Ok(app_val) = env.call_method(
                 &raw_ctx,
@@ -401,23 +534,84 @@ mod android_bridge {
             jni_clear_err(&mut env, "SyncForegroundService.stop");
         }
 
-        let Some(held) = locks else { return };
-        for opt in [&held.mcast_lock, &held.wifi_lock, &held.wake_lock] {
-            if let Some(ref g) = opt {
-                if let Ok(is_held) =
-                    env.call_method(g.as_obj(), "isHeld", "()Z", &[]).and_then(|v| v.z())
+        release_held_locks_only(&mut env);
+    }
+
+    fn stop_active_session_from_system(reason: &str) {
+        let active = ACTIVE_SESSION.lock().unwrap().take();
+        if let Some((flag, app)) = active {
+            flag.store(false, Ordering::Release);
+            if let Some(state) = app.try_state::<AppState>() {
+                let mut ctrl = state.session.lock().unwrap();
+                if ctrl
+                    .active_cancel
+                    .as_ref()
+                    .is_some_and(|f| Arc::ptr_eq(f, &flag))
                 {
-                    if is_held {
-                        let _ = env.call_method(g.as_obj(), "release", "()V", &[]);
-                    }
+                    ctrl.active_cancel = None;
+                    ctrl.is_connecting = false;
+                    ctrl.is_connected = false;
                 }
-                jni_clear_err(&mut env, "releaseSyncLock");
             }
+            release_sync_locks();
+            let _ = app.emit("connection-state", false);
+            let _ = app.emit(
+                "sync-update",
+                SyncTelemetry {
+                    status: reason.to_string(),
+                    alpha: 1.0,
+                    theta: 0.0,
+                    latency: 0.0,
+                    buffer_ms: 100.0,
+                    drops_recovered: 0,
+                    rms: 0.0,
+                },
+            );
+        } else {
+            release_sync_locks();
         }
     }
 
+    #[no_mangle]
+    pub extern "system" fn Java_com_parth_audionode_SyncForegroundService_nativeOnAudioFocusChange(
+        _env: JNIEnv,
+        _class: JClass,
+        focus_change: jint,
+    ) {
+        match focus_change {
+            1 => {
+                // AUDIOFOCUS_GAIN
+                AUDIO_MUTED_BY_FOCUS.store(false, Ordering::Release);
+                AUDIO_DUCKED_BY_FOCUS.store(false, Ordering::Release);
+            }
+            -3 => {
+                // AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+                AUDIO_DUCKED_BY_FOCUS.store(true, Ordering::Release);
+            }
+            -2 => {
+                // AUDIOFOCUS_LOSS_TRANSIENT
+                AUDIO_MUTED_BY_FOCUS.store(true, Ordering::Release);
+            }
+            -1 => {
+                // AUDIOFOCUS_LOSS
+                AUDIO_MUTED_BY_FOCUS.store(true, Ordering::Release);
+                stop_active_session_from_system("Paused: Another app took audio focus");
+            }
+            _ => {}
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_parth_audionode_SyncForegroundService_nativeOnBecomingNoisy(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        AUDIO_MUTED_BY_FOCUS.store(true, Ordering::Release);
+        stop_active_session_from_system("Paused: Headphones unplugged");
+    }
+
     /// Enumerates all non-cellular IPv4 LAN / Wi-Fi / SoftAP Hotspot / USB-tether discovery targets
-    /// using standard JDK `java.net.NetworkInterface` directly via JNI (independent of Activity subclass).
+    /// using `InterfaceAddress.getBroadcast()` + prefix length (`/16`, `/22`, `/23`, `/24`, `/25`).
     pub fn get_lan_broadcast_targets() -> Vec<String> {
         let mut out = Vec::new();
         let ctx_info = ndk_context::android_context();
@@ -531,20 +725,63 @@ mod android_bridge {
                         s
                     });
                 let Some(ip_str) = host else { continue };
-                let Ok(v4) = ip_str.parse::<std::net::Ipv4Addr>() else {
+                let Ok(v4) = ip_str.parse::<Ipv4Addr>() else {
                     continue;
                 };
-                let [a, b, c, _] = v4.octets();
+                let [a, b, _, _] = v4.octets();
                 if v4.is_loopback() || (a == 169 && b == 254) {
                     continue;
                 }
-                let bcast = format!("{a}.{b}.{c}.255:8080");
-                let gw = format!("{a}.{b}.{c}.1:8080");
-                if !out.contains(&bcast) {
-                    out.push(bcast);
+
+                // Prefer real OS-reported directed broadcast from InterfaceAddress.getBroadcast()
+                if let Ok(bcast_obj) = env
+                    .call_method(&if_addr, "getBroadcast", "()Ljava/net/InetAddress;", &[])
+                    .and_then(|v| v.l())
+                {
+                    if !bcast_obj.is_null()
+                        && env
+                            .is_instance_of(&bcast_obj, "java/net/Inet4Address")
+                            .unwrap_or(false)
+                    {
+                        let bcast_host: Option<String> = env
+                            .call_method(&bcast_obj, "getHostAddress", "()Ljava/lang/String;", &[])
+                            .and_then(|v| v.l())
+                            .ok()
+                            .and_then(|obj| {
+                                let jstr: JString = obj.into();
+                                let s: Option<String> = env.get_string(&jstr).ok().map(Into::into);
+                                s
+                            });
+                        if let Some(b_str) = bcast_host {
+                            if let Ok(b_ip) = b_str.parse::<Ipv4Addr>() {
+                                if !b_ip.is_loopback() && !b_ip.is_unspecified() {
+                                    let target = format!("{b_ip}:8080");
+                                    if !out.contains(&target) {
+                                        out.push(target);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                if !out.contains(&gw) {
-                    out.push(gw);
+
+                let prefix_len = env
+                    .call_method(&if_addr, "getNetworkPrefixLength", "()S", &[])
+                    .and_then(|v| v.s())
+                    .unwrap_or(24);
+                let prefix_u8 = if (1..=32).contains(&prefix_len) {
+                    prefix_len as u8
+                } else {
+                    24
+                };
+                let (computed_bcast, gw) = compute_v4_broadcast_and_gateway(v4, prefix_u8);
+                let bcast_target = format!("{computed_bcast}:8080");
+                let gw_target = format!("{gw}:8080");
+                if !out.contains(&bcast_target) {
+                    out.push(bcast_target);
+                }
+                if !out.contains(&gw_target) {
+                    out.push(gw_target);
                 }
             }
         }
@@ -555,12 +792,35 @@ mod android_bridge {
 
 fn acquire_android_sync_locks() {
     #[cfg(target_os = "android")]
-    android_bridge::acquire_sync_locks();
+    {
+        android_bridge::AUDIO_MUTED_BY_FOCUS.store(false, Ordering::Release);
+        android_bridge::AUDIO_DUCKED_BY_FOCUS.store(false, Ordering::Release);
+        android_bridge::acquire_sync_locks();
+    }
+}
+
+fn start_android_foreground_service() {
+    #[cfg(target_os = "android")]
+    android_bridge::start_foreground_service();
 }
 
 fn release_android_sync_locks() {
     #[cfg(target_os = "android")]
     android_bridge::release_sync_locks();
+}
+
+fn set_active_session(flag: Arc<AtomicBool>, app: AppHandle) {
+    #[cfg(target_os = "android")]
+    android_bridge::set_active_session(flag, app);
+    #[cfg(not(target_os = "android"))]
+    let _ = (flag, app);
+}
+
+fn clear_active_session_if_matches(flag: &Arc<AtomicBool>) {
+    #[cfg(target_os = "android")]
+    android_bridge::clear_active_session_if_matches(flag);
+    #[cfg(not(target_os = "android"))]
+    let _ = flag;
 }
 
 #[cfg(target_os = "android")]
@@ -572,6 +832,8 @@ struct OboeCallbackState {
     clock_state: Arc<ClockState>,
     mono_clock: MonoClock,
     hw_filter: HwLatencyFilter,
+    last_hw_us: Arc<AtomicU64>,
+    hw_settled: Arc<AtomicBool>,
     stats: Arc<NodeStats>,
     callback_count: u64,
 }
@@ -589,6 +851,11 @@ impl OboeCallbackState {
             stream.get_buffer_size_in_frames(),
             rate,
         )?;
+        if self.hw_filter.settled {
+            self.last_hw_us
+                .store(hw_latency_us.to_bits(), Ordering::Release);
+            self.hw_settled.store(true, Ordering::Release);
+        }
         Some(self.clock_state.master_now_us(&self.mono_clock) + hw_latency_us)
     }
 
@@ -656,19 +923,34 @@ impl AudioOutputCallback for OboeF32Callback {
     ) -> DataCallbackResult {
         self.0.callback_count += 1;
         self.0.callback_alive.fetch_add(1, Ordering::Relaxed);
-        let connected = self.0.play_flag.load(Ordering::Acquire);
+        let focus_muted = android_bridge::AUDIO_MUTED_BY_FOCUS.load(Ordering::Acquire);
+        let focus_ducked = android_bridge::AUDIO_DUCKED_BY_FOCUS.load(Ordering::Acquire);
+        let connected = self.0.play_flag.load(Ordering::Acquire) && !focus_muted;
 
         let Some(speaker_master_now) = self.0.next_speaker_now_us(audio_stream) else {
             audio_data.fill((0.0, 0.0));
+            self.0
+                .stats
+                .rms_bits
+                .store(0.0_f32.to_bits(), Ordering::Relaxed);
             return DataCallbackResult::Continue;
         };
 
         let out_frames = audio_data.len();
+        let duck_gain = if focus_ducked { 0.25_f32 } else { 1.0_f32 };
+        let mut sum_sq = 0.0_f32;
         self.0
             .engine
             .render(out_frames, connected, speaker_master_now, |idx, l, r| {
-                audio_data[idx] = (l, r);
+                let dl = l * duck_gain;
+                let dr = r * duck_gain;
+                sum_sq += dl * dl + dr * dr;
+                audio_data[idx] = (dl, dr);
             });
+        let rms = (sum_sq / (out_frames.max(1) * 2) as f32)
+            .sqrt()
+            .clamp(0.0, 1.0);
+        self.0.stats.rms_bits.store(rms.to_bits(), Ordering::Relaxed);
 
         self.0.publish_stats(audio_stream);
         DataCallbackResult::Continue
@@ -707,21 +989,36 @@ impl AudioOutputCallback for OboeI16Callback {
     ) -> DataCallbackResult {
         self.0.callback_count += 1;
         self.0.callback_alive.fetch_add(1, Ordering::Relaxed);
-        let connected = self.0.play_flag.load(Ordering::Acquire);
+        let focus_muted = android_bridge::AUDIO_MUTED_BY_FOCUS.load(Ordering::Acquire);
+        let focus_ducked = android_bridge::AUDIO_DUCKED_BY_FOCUS.load(Ordering::Acquire);
+        let connected = self.0.play_flag.load(Ordering::Acquire) && !focus_muted;
 
         let Some(speaker_master_now) = self.0.next_speaker_now_us(audio_stream) else {
             audio_data.fill((0, 0));
+            self.0
+                .stats
+                .rms_bits
+                .store(0.0_f32.to_bits(), Ordering::Relaxed);
             return DataCallbackResult::Continue;
         };
 
         let out_frames = audio_data.len();
         let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        let duck_gain = if focus_ducked { 0.25_f32 } else { 1.0_f32 };
+        let mut sum_sq = 0.0_f32;
 
         self.0
             .engine
             .render(out_frames, connected, speaker_master_now, |idx, l, r| {
-                audio_data[idx] = (to_i16(l), to_i16(r));
+                let dl = l * duck_gain;
+                let dr = r * duck_gain;
+                sum_sq += dl * dl + dr * dr;
+                audio_data[idx] = (to_i16(dl), to_i16(dr));
             });
+        let rms = (sum_sq / (out_frames.max(1) * 2) as f32)
+            .sqrt()
+            .clamp(0.0, 1.0);
+        self.0.stats.rms_bits.store(rms.to_bits(), Ordering::Relaxed);
 
         self.0.publish_stats(audio_stream);
         DataCallbackResult::Continue
@@ -813,22 +1110,35 @@ fn spawn_audio_thread(
     std::thread::spawn(move || {
         let mut init_tx_opt = Some(init_tx);
         let mut consecutive_open_failures = 0u32;
+        let last_hw_us = Arc::new(AtomicU64::new(12_000.0_f64.to_bits()));
+        let hw_settled = Arc::new(AtomicBool::new(false));
 
         while keepalive_flag.load(Ordering::Acquire) {
             let stream_broken = Arc::new(AtomicBool::new(false));
             let callback_alive = Arc::new(AtomicU64::new(0));
             let make_state = |rx: Receiver<DecodedAudioFrame>,
                               broken: Arc<AtomicBool>,
-                              alive: Arc<AtomicU64>| OboeCallbackState {
-                engine: PlayoutEngine::new(rx, 48_000),
-                play_flag: play_flag.clone(),
-                stream_broken: broken,
-                callback_alive: alive,
-                clock_state: clock_state.clone(),
-                mono_clock,
-                hw_filter: HwLatencyFilter::new(12_000.0),
-                stats: stats.clone(),
-                callback_count: 0,
+                              alive: Arc<AtomicU64>| {
+                let hw_filter = if hw_settled.load(Ordering::Acquire) {
+                    HwLatencyFilter::from_settled_seed(f64::from_bits(
+                        last_hw_us.load(Ordering::Acquire),
+                    ))
+                } else {
+                    HwLatencyFilter::new(12_000.0)
+                };
+                OboeCallbackState {
+                    engine: PlayoutEngine::new(rx, 48_000),
+                    play_flag: play_flag.clone(),
+                    stream_broken: broken,
+                    callback_alive: alive,
+                    clock_state: clock_state.clone(),
+                    mono_clock,
+                    hw_filter,
+                    last_hw_us: last_hw_us.clone(),
+                    hw_settled: hw_settled.clone(),
+                    stats: stats.clone(),
+                    callback_count: 0,
+                }
             };
 
             let mut started_once = false;
@@ -1024,9 +1334,14 @@ fn spawn_audio_thread(
                 move |data: &mut [f32], _| {
                     let connected = play_flag.load(Ordering::Acquire);
                     let master_now = clock_state.master_now_us(&mono_clock);
-                    engine.render(data.len() / out_ch, connected, master_now, |idx, l, r| {
+                    let frames = data.len() / out_ch;
+                    let mut sum_sq = 0.0_f32;
+                    engine.render(frames, connected, master_now, |idx, l, r| {
+                        sum_sq += l * l + r * r;
                         write_output_frame_f32(data, out_ch, idx, l, r);
                     });
+                    let rms = (sum_sq / (frames.max(1) * 2) as f32).sqrt().clamp(0.0, 1.0);
+                    stats.rms_bits.store(rms.to_bits(), Ordering::Relaxed);
                     stats.underruns.store(engine.underruns, Ordering::Relaxed);
                     stats
                         .queue_headroom_us
@@ -1040,9 +1355,14 @@ fn spawn_audio_thread(
                 move |data: &mut [i16], _| {
                     let connected = play_flag.load(Ordering::Acquire);
                     let master_now = clock_state.master_now_us(&mono_clock);
-                    engine.render(data.len() / out_ch, connected, master_now, |idx, l, r| {
+                    let frames = data.len() / out_ch;
+                    let mut sum_sq = 0.0_f32;
+                    engine.render(frames, connected, master_now, |idx, l, r| {
+                        sum_sq += l * l + r * r;
                         write_output_frame_i16(data, out_ch, idx, l, r);
                     });
+                    let rms = (sum_sq / (frames.max(1) * 2) as f32).sqrt().clamp(0.0, 1.0);
+                    stats.rms_bits.store(rms.to_bits(), Ordering::Relaxed);
                     stats.underruns.store(engine.underruns, Ordering::Relaxed);
                     stats
                         .queue_headroom_us
@@ -1072,14 +1392,40 @@ fn spawn_audio_thread(
     });
 }
 
-fn fallback_subnet_broadcast() -> Option<String> {
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    if let std::net::IpAddr::V4(ip) = sock.local_addr().ok()?.ip() {
-        let [a, b, c, _] = ip.octets();
-        return Some(format!("{a}.{b}.{c}.255:8080"));
+fn fallback_subnet_broadcasts() -> Vec<String> {
+    let mut out = Vec::new();
+    let probes = [
+        "8.8.8.8:80",
+        "192.168.137.1:80",
+        "192.168.43.1:80",
+        "172.20.10.1:80",
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+    ];
+    for probe in probes {
+        let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(probe).is_err() {
+            continue;
+        }
+        if let Ok(local) = sock.local_addr() {
+            if let std::net::IpAddr::V4(ip) = local.ip() {
+                let [a, b, c, _] = ip.octets();
+                if ip.is_loopback() || ip.is_unspecified() || (a == 169 && b == 254) {
+                    continue;
+                }
+                for target in [format!("{a}.{b}.{c}.255:8080"), format!("{a}.{b}.{c}.1:8080")] {
+                    if !out.contains(&target) {
+                        out.push(target);
+                    }
+                }
+            }
+        }
     }
-    None
+    out
 }
 
 fn build_discovery_targets() -> Vec<String> {
@@ -1093,7 +1439,7 @@ fn build_discovery_targets() -> Vec<String> {
         }
     }
     if targets.len() == 1 {
-        if let Some(sub) = fallback_subnet_broadcast() {
+        for sub in fallback_subnet_broadcasts() {
             if !targets.contains(&sub) {
                 targets.push(sub);
             }
@@ -1103,21 +1449,105 @@ fn build_discovery_targets() -> Vec<String> {
     targets
 }
 
-#[command]
-async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    if state
-        .is_connected
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        return Ok("Already connected.".to_string());
+fn drain_tokio_udp_socket(sock: &UdpSocket) {
+    let mut drain_buf = [0u8; 1024];
+    for _ in 0..64 {
+        if sock.try_recv_from(&mut drain_buf).is_err() {
+            break;
+        }
+    }
+}
+
+fn parse_matching_pong(buf: &[u8], expected_t1: u64) -> Option<SyncPong> {
+    let pong = bincode::deserialize::<SyncPong>(buf).ok()?;
+    if pong.client_send_time == expected_t1 {
+        Some(pong)
+    } else {
+        None
+    }
+}
+
+async fn recv_matching_pong(
+    sock: &UdpSocket,
+    expected_t1: u64,
+    mono_clock: &MonoClock,
+    max_wait: Duration,
+) -> Option<(SocketAddr, SyncPong, f64)> {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    let mut buf = [0u8; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match timeout(remaining, sock.recv_from(&mut buf)).await {
+            Ok(Ok((len, src))) => {
+                let t4 = mono_clock.local_now_us();
+                if let Some(pong) = parse_matching_pong(&buf[..len], expected_t1) {
+                    return Some((src, pong, t4));
+                }
+            }
+            Ok(Err(_)) | Err(_) => return None,
+        }
+    }
+}
+
+struct TelemetryDeduper {
+    last_key: Option<(String, u32, u32, i32, i64, u32)>,
+    last_emit: Instant,
+}
+
+impl TelemetryDeduper {
+    fn new() -> Self {
+        Self {
+            last_key: None,
+            last_emit: Instant::now() - Duration::from_secs(10),
+        }
     }
 
+    fn emit_if_needed(&mut self, app: &AppHandle, tel: SyncTelemetry, force: bool) {
+        let key = (
+            tel.status.clone(),
+            tel.drops_recovered,
+            tel.buffer_ms.round() as u32,
+            (tel.latency * 10.0).round() as i32,
+            (tel.theta / 10.0).round() as i64,
+            (tel.rms * 100.0).round() as u32,
+        );
+        let changed = self.last_key.as_ref() != Some(&key);
+        if force || changed || self.last_emit.elapsed() >= Duration::from_secs(2) {
+            self.last_key = Some(key);
+            self.last_emit = Instant::now();
+            let _ = app.emit("sync-update", tel);
+        }
+    }
+}
+
+#[command]
+async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let session_flag = {
+        let mut ctrl = state.session.lock().unwrap();
+        if ctrl.is_connected {
+            return Ok("Already connected.".to_string());
+        }
+        if ctrl.is_connecting {
+            return Err("Connection already in progress.".to_string());
+        }
+        ctrl.is_connecting = true;
+        let flag = Arc::new(AtomicBool::new(true));
+        if let Some(old) = ctrl.active_cancel.replace(flag.clone()) {
+            old.store(false, Ordering::Release);
+        }
+        flag
+    };
+
     let mut guard = ConnectGuard {
-        flag: state.is_connected.clone(),
+        session_flag: session_flag.clone(),
+        app_handle: app_handle.clone(),
         defused: false,
     };
 
+    set_active_session(session_flag.clone(), app_handle.clone());
     acquire_android_sync_locks();
     let mono_clock = MonoClock::new();
     let mut seed = mono_clock.wall_epoch_us()
@@ -1136,6 +1566,7 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         drops_unrecovered: AtomicU32::new(0),
         queue_headroom_us: AtomicI32::new(0),
         playout_buffer_us: AtomicU32::new(100_000),
+        rms_bits: AtomicU32::new(0.0_f32.to_bits()),
     });
 
     // 1. ZERO-CONFIG MULTI-INTERFACE DISCOVERY + UNICAST CALIBRATION
@@ -1162,13 +1593,21 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
             latency: 0.0,
             buffer_ms: initial_buf_ms,
             drops_recovered: 0,
+            rms: 0.0,
         },
     );
 
     for i in 0..45 {
+        if !session_flag.load(Ordering::Acquire) {
+            return Err("Connection cancelled.".to_string());
+        }
+
+        drain_tokio_udp_socket(&sync_socket);
+
         let t1 = mono_clock.local_now_us();
+        let expected_t1 = t1.round() as u64;
         let ping = SyncPing {
-            client_send_time: t1.round() as u64,
+            client_send_time: expected_t1,
             client_id,
             underruns: 0,
             drops_recovered: 0,
@@ -1185,36 +1624,36 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
             let _ = sync_socket.send_to(&bytes, &unicast_target).await;
         }
 
-        let mut buf = [0u8; 1024];
-        if let Ok(Ok((len, src))) =
-            timeout(Duration::from_millis(200), sync_socket.recv_from(&mut buf)).await
+        if let Some((src, pong, t4)) =
+            recv_matching_pong(&sync_socket, expected_t1, &mono_clock, Duration::from_millis(200))
+                .await
         {
             let was_discovery = unicast_target.is_empty();
             if was_discovery {
+                // Latch server_ip / unicast_target ONLY AFTER SyncPong deserializes & matches t1
                 server_ip = src.ip().to_string();
                 unicast_target = format!("{}:8080", server_ip);
             }
 
-            let t4 = mono_clock.local_now_us();
-            if let Ok(pong) = bincode::deserialize::<SyncPong>(&buf[..len]) {
-                initial_buf_ms = pong.playout_buffer_us as f64 / 1000.0;
-                stats
-                    .playout_buffer_us
-                    .store(pong.playout_buffer_us, Ordering::Relaxed);
+            initial_buf_ms = pong.playout_buffer_us as f64 / 1000.0;
+            stats
+                .playout_buffer_us
+                .store(pong.playout_buffer_us, Ordering::Relaxed);
 
-                if !was_discovery {
-                    let t2 = pong.master_recv_time as f64;
-                    let t3 = pong.master_send_time as f64;
-                    let rtt = ((t4 - t1) - (t3 - t2)).max(0.0);
-                    let offset = ((t2 - t1) + (t3 - t4)) / 2.0;
-                    initial_samples.push((rtt, t1, offset));
-                }
+            if !was_discovery {
+                let t2 = pong.master_recv_time as f64;
+                let t3 = pong.master_send_time as f64;
+                let rtt = ((t4 - t1) - (t3 - t2)).max(0.0);
+                let offset = ((t2 - t1) + (t3 - t4)) / 2.0;
+                initial_samples.push((rtt, t1, offset));
             }
+        } else if unicast_target.is_empty() && i >= 18 {
+            break;
         }
 
         tokio::time::sleep(Duration::from_millis(12)).await;
 
-        if i % 10 == 0 {
+        if i % 10 == 0 && !unicast_target.is_empty() {
             let _ = app_handle.emit(
                 "sync-update",
                 SyncTelemetry {
@@ -1224,6 +1663,7 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
                     latency: 0.0,
                     buffer_ms: initial_buf_ms,
                     drops_recovered: 0,
+                    rms: 0.0,
                 },
             );
         }
@@ -1262,6 +1702,7 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
             latency: init_latency_ms,
             buffer_ms: initial_buf_ms,
             drops_recovered: 0,
+            rms: 0.0,
         },
     );
 
@@ -1269,8 +1710,8 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<bool>();
 
     spawn_audio_thread(
-        state.is_connected.clone(),
-        state.is_connected.clone(),
+        session_flag.clone(),
+        session_flag.clone(),
         clock_state.clone(),
         mono_clock,
         pkt_rx,
@@ -1284,31 +1725,61 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
     );
 
     if !init_success {
-        return Err("Failed to initialize mobile audio device.".to_string());
+        return Err("Failed to initialize audio output device.".to_string());
     }
 
-    // THREAD 2: Large-SO_RCVBUF UDP Audio Listener + FEC Reconstructor
-    let listen_flag = state.is_connected.clone();
-    let recv_stats = stats.clone();
-    std::thread::spawn(move || {
-        let mut bound = None;
-        for attempt in 0..20 {
-            match bind_reuse_udp_socket("0.0.0.0:8081") {
-                Ok(s) => {
-                    bound = Some(s);
-                    break;
-                }
-                Err(e) => {
-                    if attempt == 19 {
-                        eprintln!("AUDIO NET: bind :8081 failed after retries: {e}");
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+    // Bind UDP :8081 BEFORE promoting connection or starting ForegroundService so bind errors surface to UI.
+    let mut bound_audio_socket = None;
+    let mut last_bind_err = String::new();
+    for attempt in 0..20 {
+        if !session_flag.load(Ordering::Acquire) {
+            return Err("Connection cancelled.".to_string());
+        }
+        match bind_reuse_udp_socket("0.0.0.0:8081") {
+            Ok(s) => {
+                bound_audio_socket = Some(s);
+                break;
+            }
+            Err(e) => {
+                last_bind_err = e.to_string();
+                if attempt < 19 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
         }
-        let Some(mut audio_socket) = bound else { return };
+    }
+    let mut audio_socket = match bound_audio_socket {
+        Some(s) => s,
+        None => {
+            return Err(format!("Failed to bind UDP port 8081: {last_bind_err}"));
+        }
+    };
 
+    if !session_flag.load(Ordering::Acquire) {
+        return Err("Connection cancelled.".to_string());
+    }
+    {
+        let mut ctrl = state.session.lock().unwrap();
+        if !ctrl
+            .active_cancel
+            .as_ref()
+            .is_some_and(|f| Arc::ptr_eq(f, &session_flag))
+        {
+            return Err("Connection cancelled.".to_string());
+        }
+        ctrl.is_connecting = false;
+        ctrl.is_connected = true;
+    }
+
+    // Start Android ForegroundService ONLY AFTER discovery + audio init + :8081 bind succeed!
+    start_android_foreground_service();
+    let _ = app_handle.emit("connection-state", true);
+
+    // THREAD 2: Large-SO_RCVBUF UDP Audio Listener + FEC Reconstructor
+    let listen_flag = session_flag.clone();
+    let recv_stats = stats.clone();
+    let app_handle_recv = app_handle.clone();
+    std::thread::spawn(move || {
         tune_std_udp_socket(&audio_socket, Some(1_048_576), None, Some(DSCP_EF_TOS));
         let _ = audio_socket.set_read_timeout(Some(Duration::from_millis(50)));
 
@@ -1344,16 +1815,40 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
                 {
                     net_errs = 0;
                 }
-                Err(_) => {
+                Err(err) => {
                     net_errs = net_errs.saturating_add(1);
                     if net_errs >= 10 {
-                        if let Ok(fresh) = bind_reuse_udp_socket("0.0.0.0:8081") {
-                            tune_std_udp_socket(&fresh, Some(1_048_576), None, Some(DSCP_EF_TOS));
-                            let _ = fresh.set_read_timeout(Some(Duration::from_millis(50)));
-                            audio_socket = fresh;
-                            net_errs = 0;
-                        } else {
-                            std::thread::sleep(Duration::from_millis(50));
+                        match bind_reuse_udp_socket("0.0.0.0:8081") {
+                            Ok(fresh) => {
+                                tune_std_udp_socket(&fresh, Some(1_048_576), None, Some(DSCP_EF_TOS));
+                                let _ = fresh.set_read_timeout(Some(Duration::from_millis(50)));
+                                audio_socket = fresh;
+                                net_errs = 0;
+                            }
+                            Err(bind_err) => {
+                                eprintln!(
+                                    "AUDIO NET: rebind :8081 failed after recv err ({err}): {bind_err}"
+                                );
+                                let _ = app_handle_recv.emit(
+                                    "sync-update",
+                                    SyncTelemetry {
+                                        status: format!("Socket :8081 error: {bind_err}"),
+                                        alpha: 1.0,
+                                        theta: 0.0,
+                                        latency: 0.0,
+                                        buffer_ms: recv_stats
+                                            .playout_buffer_us
+                                            .load(Ordering::Relaxed)
+                                            as f64
+                                            / 1000.0,
+                                        drops_recovered: recv_stats
+                                            .drops_recovered
+                                            .load(Ordering::Relaxed),
+                                        rms: 0.0,
+                                    },
+                                );
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
                         }
                     }
                 }
@@ -1362,7 +1857,7 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
     });
 
     // BACKGROUND SYNC TASK: Closed-loop telemetry + RTT²-Weighted Centered OLS + Auto-Recovery
-    let sync_flag = state.is_connected.clone();
+    let sync_flag = session_flag.clone();
     let app_handle_bg = app_handle.clone();
     let mut hub_addr = unicast_target;
 
@@ -1377,7 +1872,6 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         let _ = ka_socket.set_broadcast(true);
         tune_tokio_udp_socket(&ka_socket, Some(262_144), Some(262_144), Some(DSCP_EF_TOS));
 
-        let mut buf = [0u8; 1024];
         let mut history: VecDeque<(f64, f64, f64)> = best_samples
             .iter()
             .map(|&(rtt, t1, offset)| (rtt, t1 - t0, offset))
@@ -1386,11 +1880,17 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
         let mut smoothed_theta = init_theta;
         let mut diag_counter = 0u32;
         let mut missed_pongs = 0u32;
+        let mut epoch_jump_streak = 0u32;
+        let mut burst_remaining = 0u32;
+        let mut deduper = TelemetryDeduper::new();
 
         while sync_flag.load(Ordering::Acquire) {
+            drain_tokio_udp_socket(&ka_socket);
+
             let t1 = mono_clock.local_now_us();
+            let expected_t1 = t1.round() as u64;
             let ping = SyncPing {
-                client_send_time: t1.round() as u64,
+                client_send_time: expected_t1,
                 client_id: stats.client_id,
                 underruns: stats.underruns.load(Ordering::Relaxed),
                 drops_recovered: stats.drops_recovered.load(Ordering::Relaxed),
@@ -1414,108 +1914,142 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
                 }
             }
 
-            if let Ok(Ok((len, src))) =
-                timeout(Duration::from_millis(300), ka_socket.recv_from(&mut buf)).await
+            if let Some((src, pong, t4)) =
+                recv_matching_pong(&ka_socket, expected_t1, &mono_clock, Duration::from_millis(300))
+                    .await
             {
                 missed_pongs = 0;
                 let fresh_hub = format!("{}:8080", src.ip());
-                if fresh_hub != hub_addr {
+                let hub_migrated = fresh_hub != hub_addr;
+                if hub_migrated {
                     eprintln!("SYNC RECOVERY: Hub migrated {} -> {}", hub_addr, fresh_hub);
                     hub_addr = fresh_hub;
                 }
 
-                let t4 = mono_clock.local_now_us();
-                if let Ok(pong) = bincode::deserialize::<SyncPong>(&buf[..len]) {
-                    stats
-                        .playout_buffer_us
-                        .store(pong.playout_buffer_us, Ordering::Relaxed);
+                stats
+                    .playout_buffer_us
+                    .store(pong.playout_buffer_us, Ordering::Relaxed);
 
-                    let t2 = pong.master_recv_time as f64;
-                    let t3 = pong.master_send_time as f64;
-                    let rtt = ((t4 - t1) - (t3 - t2)).max(0.0);
+                let t2 = pong.master_recv_time as f64;
+                let t3 = pong.master_send_time as f64;
+                let rtt = ((t4 - t1) - (t3 - t2)).max(0.0);
 
-                    if rtt < min_rtt_us {
-                        min_rtt_us = rtt;
+                if rtt < min_rtt_us {
+                    min_rtt_us = rtt;
+                } else {
+                    min_rtt_us += ((rtt - min_rtt_us) * 0.02).clamp(35.0, 500.0);
+                }
+
+                let rtt_limit = (min_rtt_us * 1.45 + 3_000.0).max(15_000.0);
+                if rtt <= rtt_limit {
+                    let offset = ((t2 - t1) + (t3 - t4)) / 2.0;
+                    let latency_ms = (rtt / 2.0) / 1000.0;
+
+                    let jump_us = (offset - smoothed_theta).abs();
+                    if jump_us > 15_000.0 {
+                        epoch_jump_streak = epoch_jump_streak.saturating_add(1);
+                        if hub_migrated || rtt < 25_000.0 || epoch_jump_streak >= 2 {
+                            eprintln!(
+                                "SYNC EPOCH RESET: jump={:.2}ms rtt={:.2}ms -> re-centering clock",
+                                jump_us / 1000.0,
+                                rtt / 1000.0
+                            );
+                            history.clear();
+                            smoothed_theta = offset;
+                            min_rtt_us = rtt;
+                            epoch_jump_streak = 0;
+                            burst_remaining = 8;
+                            clock_state.set(t1, 1.0, offset);
+                        }
                     } else {
-                        min_rtt_us += ((rtt - min_rtt_us) * 0.02).clamp(35.0, 500.0);
+                        epoch_jump_streak = 0;
                     }
 
-                    let rtt_limit = (min_rtt_us * 1.45 + 3_000.0).max(15_000.0);
-                    if rtt <= rtt_limit {
-                        let offset = ((t2 - t1) + (t3 - t4)) / 2.0;
-                        let latency_ms = (rtt / 2.0) / 1000.0;
+                    if history.len() >= 80 {
+                        history.pop_front();
+                    }
+                    history.push_back((rtt, t1 - t0, offset));
 
-                        if history.len() >= 80 {
-                            history.pop_front();
+                    if history.len() >= 10 {
+                        let mut sorted: Vec<(f64, f64, f64)> = history.iter().copied().collect();
+                        sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                        let clean_len = ((sorted.len() * 2) / 5).max(6).min(sorted.len());
+                        let clean = &sorted[..clean_len];
+
+                        let mut x_min = f64::MAX;
+                        let mut x_max = f64::MIN;
+                        for &(_, x, _) in clean {
+                            x_min = x_min.min(x);
+                            x_max = x_max.max(x);
                         }
-                        history.push_back((rtt, t1 - t0, offset));
+                        let x_span = x_max - x_min;
+                        let allow_slope = clean.len() >= 18 && x_span >= 25_000_000.0;
 
-                        if history.len() >= 10 {
-                            let mut sorted: Vec<(f64, f64, f64)> = history.iter().copied().collect();
-                            sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-                            let clean_len = ((sorted.len() * 2) / 5).max(6).min(sorted.len());
-                            let clean = &sorted[..clean_len];
+                        let (w_mean_x, w_mean_y, m) = weighted_ols(clean, allow_slope);
+                        let new_alpha = 1.0 + m;
+                        if history.len() == 10 && burst_remaining > 0 {
+                            smoothed_theta = w_mean_y;
+                        } else {
+                            smoothed_theta += (w_mean_y - smoothed_theta) * 0.35;
+                        }
+                        let t_ref = t0 + w_mean_x;
 
-                            let mut x_min = f64::MAX;
-                            let mut x_max = f64::MIN;
-                            for &(_, x, _) in clean {
-                                x_min = x_min.min(x);
-                                x_max = x_max.max(x);
-                            }
-                            let x_span = x_max - x_min;
-                            let allow_slope = clean.len() >= 18 && x_span >= 25_000_000.0;
+                        clock_state.set(t_ref, new_alpha, smoothed_theta);
 
-                            let (w_mean_x, w_mean_y, m) = weighted_ols(clean, allow_slope);
-                            let new_alpha = 1.0 + m;
-                            smoothed_theta += (w_mean_y - smoothed_theta) * 0.08;
-                            let t_ref = t0 + w_mean_x;
-
-                            clock_state.set(t_ref, new_alpha, smoothed_theta);
-
-                            diag_counter += 1;
-                            if diag_counter % 8 == 0 {
-                                eprintln!(
-                                    "SYNC DIAG: rtt={:.2}ms min={:.2}ms dtheta={:.0}us alpha={:.7} buf={:.0}ms",
-                                    rtt / 1000.0,
-                                    min_rtt_us / 1000.0,
-                                    w_mean_y - init_theta,
-                                    new_alpha,
-                                    pong.playout_buffer_us as f64 / 1000.0
-                                );
-                            }
-
-                            let _ = app_handle_bg.emit(
-                                "sync-update",
-                                SyncTelemetry {
-                                    status: "ACTIVE SYNC".to_string(),
-                                    alpha: new_alpha,
-                                    theta: smoothed_theta,
-                                    latency: latency_ms,
-                                    buffer_ms: pong.playout_buffer_us as f64 / 1000.0,
-                                    drops_recovered: stats.drops_recovered.load(Ordering::Relaxed),
-                                },
+                        diag_counter += 1;
+                        if diag_counter % 8 == 0 {
+                            eprintln!(
+                                "SYNC DIAG: rtt={:.2}ms min={:.2}ms dtheta={:.0}us alpha={:.7} buf={:.0}ms",
+                                rtt / 1000.0,
+                                min_rtt_us / 1000.0,
+                                w_mean_y - init_theta,
+                                new_alpha,
+                                pong.playout_buffer_us as f64 / 1000.0
                             );
                         }
+
+                        deduper.emit_if_needed(
+                            &app_handle_bg,
+                            SyncTelemetry {
+                                status: "ACTIVE SYNC".to_string(),
+                                alpha: new_alpha,
+                                theta: smoothed_theta,
+                                latency: latency_ms,
+                                buffer_ms: pong.playout_buffer_us as f64 / 1000.0,
+                                drops_recovered: stats.drops_recovered.load(Ordering::Relaxed),
+                                rms: f32::from_bits(stats.rms_bits.load(Ordering::Relaxed)),
+                            },
+                            false,
+                        );
                     }
                 }
             } else {
                 missed_pongs = missed_pongs.saturating_add(1);
                 if missed_pongs >= 10 {
-                    let _ = app_handle_bg.emit(
-                        "sync-update",
+                    deduper.emit_if_needed(
+                        &app_handle_bg,
                         SyncTelemetry {
                             status: "Re-acquiring Hub...".to_string(),
                             alpha: 1.0,
                             theta: smoothed_theta,
                             latency: 0.0,
-                            buffer_ms: stats.playout_buffer_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                            buffer_ms: stats.playout_buffer_us.load(Ordering::Relaxed) as f64
+                                / 1000.0,
                             drops_recovered: stats.drops_recovered.load(Ordering::Relaxed),
+                            rms: f32::from_bits(stats.rms_bits.load(Ordering::Relaxed)),
                         },
+                        false,
                     );
                 }
             }
 
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            let sleep_ms = if burst_remaining > 0 {
+                burst_remaining -= 1;
+                15
+            } else {
+                350
+            };
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         }
     });
 
@@ -1524,35 +2058,35 @@ async fn connect_to_hub(app_handle: AppHandle, state: State<'_, AppState>) -> Re
 }
 
 #[command]
-fn disconnect(state: State<AppState>) -> String {
-    state.is_connected.store(false, Ordering::Release);
+fn disconnect(app_handle: AppHandle, state: State<AppState>) -> String {
+    let active = {
+        let mut ctrl = state.session.lock().unwrap();
+        ctrl.is_connecting = false;
+        ctrl.is_connected = false;
+        ctrl.active_cancel.take()
+    };
+    if let Some(flag) = active {
+        flag.store(false, Ordering::Release);
+        clear_active_session_if_matches(&flag);
+    }
     release_android_sync_locks();
+    let _ = app_handle.emit("connection-state", false);
     "Disconnected.".to_string()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .manage(AppState {
-            is_connected: Arc::new(AtomicBool::new(false)),
+            session: Mutex::new(SessionControl {
+                active_cancel: None,
+                is_connecting: false,
+                is_connected: false,
+            }),
         })
         .invoke_handler(tauri::generate_handler![connect_to_hub, disconnect])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
-}
-
-#[cfg(target_os = "android")]
-#[no_mangle]
-pub extern "C" fn __cxa_pure_virtual() {
-    eprintln!("CRITICAL: __cxa_pure_virtual called!");
-}
-
-#[cfg(target_os = "android")]
-#[no_mangle]
-pub extern "C" fn __gxx_personality_v0() -> i32 {
-    eprintln!("CRITICAL: __gxx_personality_v0 called!");
-    0
 }
 
 #[cfg(test)]
@@ -1587,6 +2121,57 @@ mod tests {
         }
         let fallback_us = filter.update(None, 512, 44_100).unwrap();
         assert!((12_000.0..=200_000.0).contains(&fallback_us));
+    }
+
+    #[test]
+    fn hw_latency_filter_preserves_settled_seed_and_adapts_on_route_change() {
+        let mut filter = HwLatencyFilter::from_settled_seed(13_500.0);
+        // Immediate output without 16-callback mute
+        let first = filter.update(Some(13.6), 192, 48_000).unwrap();
+        assert!((first - 13_500.0).abs() < 200.0);
+
+        // Route change to 180 ms Bluetooth A2DP converges quickly after 6 divergent callbacks
+        let mut latest = first;
+        for _ in 0..16 {
+            latest = filter.update(Some(180.0), 192, 48_000).unwrap();
+        }
+        assert!(latest > 140_000.0, "Expected fast route adaptation; got {latest}");
+    }
+
+    #[test]
+    fn pong_verification_rejects_stale_and_malformed_packets() {
+        assert!(parse_matching_pong(&[1, 2, 3], 42).is_none());
+
+        let stale = SyncPong {
+            client_send_time: 100,
+            master_recv_time: 200,
+            master_send_time: 201,
+            playout_buffer_us: 100_000,
+            trim_us: 0,
+        };
+        let stale_bytes = bincode::serialize(&stale).unwrap();
+        assert!(parse_matching_pong(&stale_bytes, 101).is_none());
+        assert!(parse_matching_pong(&stale_bytes, 100).is_some());
+    }
+
+    #[test]
+    fn subnet_broadcast_handles_non_24_prefixes() {
+        assert_eq!(
+            compute_v4_broadcast_and_gateway(Ipv4Addr::new(172, 16, 4, 20), 16),
+            (Ipv4Addr::new(172, 16, 255, 255), Ipv4Addr::new(172, 16, 0, 1))
+        );
+        assert_eq!(
+            compute_v4_broadcast_and_gateway(Ipv4Addr::new(10, 20, 3, 45), 22),
+            (Ipv4Addr::new(10, 20, 3, 255), Ipv4Addr::new(10, 20, 0, 1))
+        );
+        assert_eq!(
+            compute_v4_broadcast_and_gateway(Ipv4Addr::new(192, 168, 3, 45), 23),
+            (Ipv4Addr::new(192, 168, 3, 255), Ipv4Addr::new(192, 168, 2, 1))
+        );
+        assert_eq!(
+            compute_v4_broadcast_and_gateway(Ipv4Addr::new(192, 168, 1, 140), 25),
+            (Ipv4Addr::new(192, 168, 1, 255), Ipv4Addr::new(192, 168, 1, 129))
+        );
     }
 
     #[test]

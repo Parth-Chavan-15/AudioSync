@@ -16,13 +16,8 @@ val tauriProperties = Properties().apply {
 android {
     namespace = "com.parth.audionode"
     compileSdk = 35
-    sourceSets {
-        getByName("main") {
-            jniLibs.srcDir("../../../safe-jni")
-        }
-    }
     packaging {
-        jniLibs.pickFirsts.add("**/libc++_shared.so") // <--- ADD THIS LINE
+        jniLibs.pickFirsts.add("**/libc++_shared.so")
     }
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
@@ -47,6 +42,7 @@ android {
         getByName("release") {
             signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 *fileTree(".") { include("**/*.pro") }
                     .plus(getDefaultProguardFile("proguard-android-optimize.txt"))
