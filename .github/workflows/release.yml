@@ -30,17 +30,27 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Build Hub frontend for Tauri context tests
+        working-directory: audio_hub
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Node frontend for Tauri context tests
+        working-directory: audio_node_mobile
+        run: |
+          npm ci
+          npm run build
+
       - name: Run workspace unit tests
         run: cargo test --workspace
 
       - name: Run sync_audio_engine harness tests
         run: cargo test -p sync_audio_engine --features harness
 
-      - name: Install Hub frontend dependencies & build release
+      - name: Build Windows Hub release installer
         working-directory: audio_hub
-        run: |
-          npm ci
-          npm run tauri build -- --bundles nsis
+        run: npm run tauri build -- --bundles nsis
 
       - name: Verify & stage Windows release assets
         shell: pwsh
