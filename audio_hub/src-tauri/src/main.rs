@@ -265,11 +265,11 @@ impl Drop for NodeGuard {
     }
 }
 
-struct StreamGuard {
+struct WasapiStreamGuard {
     client: AudioClient,
 }
 
-impl Drop for StreamGuard {
+impl Drop for WasapiStreamGuard {
     fn drop(&mut self) {
         let _ = self.client.stop_stream();
     }
@@ -577,7 +577,7 @@ fn spawn_local_pc_render(
                 continue;
             }
 
-            let _stream_guard = StreamGuard { client };
+            let _stream_guard = WasapiStreamGuard { client };
             let identity_clock = ClockState::identity(&hub_clock);
             let mut engine = PlayoutEngine::new(local_rx.clone(), sample_rate);
             let bytes_per_frame = channels * bps;
@@ -728,7 +728,7 @@ fn spawn_windows_node_render(
                 continue;
             }
 
-            let _stream_guard = StreamGuard { client };
+            let _stream_guard = WasapiStreamGuard { client };
             if first_init {
                 let _ = init_tx.try_send(Ok(()));
                 first_init = false;
@@ -1239,7 +1239,7 @@ fn start_broadcast(app_handle: AppHandle, state: State<AppState>) -> Result<Stri
                 continue;
             }
 
-            let _stream_guard = StreamGuard { client };
+            let _stream_guard = WasapiStreamGuard { client };
             if first_init {
                 let _ = init_tx.try_send(Ok(()));
                 first_init = false;
